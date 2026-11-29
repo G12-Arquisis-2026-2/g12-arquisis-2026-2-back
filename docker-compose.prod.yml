@@ -23,6 +23,7 @@ services:
     environment:
       RAILS_ENV: production
       SOLID_QUEUE_IN_PUMA: "true"
+      AWS_REGION: us-east-2
     ports:
       - "127.0.0.1:3000:80"
     depends_on:
@@ -46,6 +47,7 @@ services:
     env_file: .env
     environment:
       ENABLE_PUBLISHER: ${ENABLE_PUBLISHER:-false}
+      AWS_REGION: us-east-2
     depends_on:
       web:
         condition: service_healthy
