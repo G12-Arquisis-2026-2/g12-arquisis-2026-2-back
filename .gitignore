@@ -14,3 +14,6 @@
 .env.*
 !.env.example
 *.pem
+
+.DS_Store
+*.DS_Store
