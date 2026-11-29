@@ -44,9 +44,9 @@ Se opta por la Alternativa 2 (Worker Desacoplado) bajo el estilo de Arquitectura
 
 ## Reexamen E2
 
-La decisión se mantiene. En la E2 el protocolo v3 agrega una segunda cola (`market.TK3`), mensajes directos entre ciudades y la verificación de identidad en el receptor. Se evaluó si el connector debía seguir siendo la única puerta al broker, y el ADR7 decide que sí: el mismo connector abre un canal y un consumidor por cola, responde a la ciudad que envió cada mensaje, y el outbox publica también a otras ciudades y al mercado. Todas las tácticas de este ADR (confirmación manual, reconexión de Bunny, vigilancia, healthcheck y outbox) se reutilizan sin cambios de fondo.
+La decisión se mantiene. En la E2 el protocolo v3 agrega una segunda cola (`market.TK3`), mensajes directos entre ciudades y la verificación de identidad en el receptor. Se evaluó si el connector debía seguir siendo la única puerta al broker, y el [ADR1.1](ADR1.1.md) decide que sí: el mismo connector abre un canal y un consumidor por cola, responde a la ciudad que envió cada mensaje, y el outbox publica también a otras ciudades y al mercado. Todas las tácticas de este ADR (confirmación manual, reconexión de Bunny, vigilancia, healthcheck y outbox) se reutilizan sin cambios de fondo.
 
 Cambios respecto de lo evaluado en la E1:
 1. **La vigilancia ya no reinicia por el canal del outbox:** si el broker lo cierra, se reabre ese canal y el mensaje queda fallido; el proceso solo termina por los canales de consumo.
 2. **La regla de los 4 reintentos sigue siendo el punto débil:** un mensaje que la API rechaza con 500 de forma repetida frena la cola unos 65 segundos antes de descartarse. Se observó con un `swap-proposed` con token inválido, y la solución es que la API no responda 500 en ese caso.
-3. **Evidencia:** las pruebas de reconexión y de aislamiento de la E2 están en el post-mortem del ADR7.
+3. **Evidencia:** las pruebas de reconexión y de aislamiento de la E2 están en el post-mortem del [ADR1.1](ADR1.1.md).

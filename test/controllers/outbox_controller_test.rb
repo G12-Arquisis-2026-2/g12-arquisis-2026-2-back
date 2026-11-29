@@ -177,6 +177,33 @@ class OutboxControllerTest < ActionDispatch::IntegrationTest
     assert_nil OutboxMessage.first.locked_by
   end
 
+  # --- logs estructurados ---
+
+  test "marking a row logs sent or failed with its ids, and claim logs how many rows and for which relay" do
+    sent = publish("negotiation-report")
+    failed = publish("request")
+
+    logs = structured_logs do
+      post "/events/outbox/claim", params: { relay: "relay-a" }.to_json, headers: { "CONTENT_TYPE" => "application/json" }
+      mark(sent, { status: "sent" })
+      mark(failed, { status: "failed", reason: "sin permiso" })
+    end
+
+    by_message = logs.index_by { |line| line["message"] }
+    assert_equal({ "relay" => "relay-a", "rows" => 2 }, by_message["outbox_claimed"].slice("relay", "rows"))
+    assert_equal ["INFO", "cycle-7", sent.idpk, sent.msg_id, "central"],
+                 by_message["outbox_sent"].values_at("level", "cycleId", "idpk", "msgId", "destination")
+    assert_equal ["WARN", failed.id, "sin permiso"], by_message["outbox_failed"].values_at("level", "outboxId", "reason")
+  end
+
+  test "an empty claim is not logged" do
+    logs = structured_logs do
+      post "/events/outbox/claim", params: { relay: "relay-a" }.to_json, headers: { "CONTENT_TYPE" => "application/json" }
+    end
+
+    assert_empty logs
+  end
+
   # --- atraso del outbox ---
 
   test "lag answers the three numbers" do
@@ -236,5 +263,18 @@ class OutboxControllerTest < ActionDispatch::IntegrationTest
     get "/events/outbox/current-offer"
 
     assert_response :no_content
+  end
+
+  # líneas JSON de StructuredLogger escritas mientras corre el bloque
+  def structured_logs
+    lines = []
+    logger = Rails.logger
+    Rails.logger = ActiveSupport::Logger.new(StringIO.new).tap do |fake|
+      fake.define_singleton_method(:add) { |_severity, message = nil, progname = nil| lines << (message || progname).to_s }
+    end
+    yield
+    lines.filter_map { |text| JSON.parse(text) rescue nil }
+  ensure
+    Rails.logger = logger
   end
 end

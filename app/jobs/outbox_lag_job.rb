@@ -10,7 +10,7 @@ class OutboxLagJob < ApplicationJob
   def perform
     lag = OutboxMessage.lag
     sent = report(lag)
-    Rails.logger.info("[OutboxLag] #{lag.map { |name, value| "#{name}=#{value}" }.join(' ')} new_relic=#{sent}")
+    StructuredLogger.info("outbox_lag", **lag, new_relic: sent)
   end
 
   private

@@ -41,11 +41,13 @@ class AcceptMarketBidJob < ApplicationJob
         status: :pending
       )
     end
+    MarketFeed.bid_accepted(bid)
 
     result = WalletClient.new.accept_swap(swap_id: bid.swap_id, idempotency_key: accept_idpk)
     return if result.success? || result.retry_required?
 
     bid.update!(status: "rejected")
+    MarketFeed.bid_rejected(bid, reason: "WALLET_ACCEPT_FAILED")
     SwapIntention.find_by(idpk: accept_idpk)&.update!(status: :rejected)
     MarketCycleJob.perform_later(bid.cycle_id)
   end
