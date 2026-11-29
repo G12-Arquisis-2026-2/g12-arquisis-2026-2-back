@@ -1,0 +1,289 @@
+{
+  "Comment": "EnergyShark AD7 seller swap saga",
+  "StartAt": "Reservar",
+  "States": {
+    "Reservar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-reservar",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.reservation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.reservationFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "Proponer"
+    },
+    "Proponer": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "energyshark-proponer",
+        "Payload": {
+          "input.$": "$",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.proposalEvent",
+      "TimeoutSeconds": 1200,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "WalletTransient",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.proposalFailure",
+          "Next": "Compensar"
+        }
+      ],
+      "Next": "EvaluarPropuesta"
+    },
+    "EvaluarPropuesta": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.proposalEvent.type",
+          "StringEquals": "swap-proposed",
+          "Next": "AvisarYEsperarCierre"
+        },
+        {
+          "Variable": "$.proposalEvent.state",
+          "StringEquals": "proposed",
+          "Next": "AvisarYEsperarCierre"
+        },
+        {
+          "Variable": "$.proposalEvent.status",
+          "StringEquals": "proposed",
+          "Next": "AvisarYEsperarCierre"
+        },
+        {
+          "Variable": "$.proposalEvent.swapId",
+          "IsPresent": true,
+          "Next": "AvisarYEsperarCierre"
+        }
+      ],
+      "Default": "Compensar"
+    },
+    "AvisarYEsperarCierre": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "energyshark-avisar",
+        "Payload": {
+          "input.$": "$",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.closureEvent",
+      "TimeoutSeconds": 1200,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.TaskFailed"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.notificationFailure",
+          "Next": "Cancelar"
+        }
+      ],
+      "Next": "EvaluarCierre"
+    },
+    "EvaluarCierre": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.closureEvent.type",
+          "StringEquals": "swap-settled",
+          "Next": "Reconciliar"
+        },
+        {
+          "Variable": "$.closureEvent.state",
+          "StringEquals": "settled",
+          "Next": "Reconciliar"
+        },
+        {
+          "Variable": "$.closureEvent.type",
+          "StringEquals": "swap-cancelled",
+          "Next": "Compensar"
+        },
+        {
+          "Variable": "$.closureEvent.type",
+          "StringEquals": "swap-expired",
+          "Next": "Compensar"
+        },
+        {
+          "Variable": "$.closureEvent.type",
+          "StringEquals": "swap-rejected",
+          "Next": "Compensar"
+        }
+      ],
+      "Default": "Cancelar"
+    },
+    "Reconciliar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-reconciliar",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.reconciliation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.reconciliationFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "Liquidado"
+    },
+    "Cancelar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "energyshark-cancelar",
+        "Payload": {
+          "input.$": "$",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.cancellationEvent",
+      "TimeoutSeconds": 1200,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "WalletTransient",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.cancellationFailure",
+          "Next": "Compensar"
+        }
+      ],
+      "Next": "Compensar"
+    },
+    "Compensar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-compensar",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.compensation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.compensationFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "Cancelado"
+    },
+    "Liquidado": {
+      "Type": "Succeed"
+    },
+    "Cancelado": {
+      "Type": "Succeed"
+    },
+    "Falla": {
+      "Type": "Fail",
+      "Error": "SellerSagaFailed",
+      "Cause": "La saga del vendedor no pudo completar o compensar la operación."
+    }
+  }
+}

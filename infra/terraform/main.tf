@@ -119,6 +119,15 @@ data "aws_iam_policy_document" "saga_lambda" {
     ]
     resources = [aws_dynamodb_table.task_tokens.arn]
   }
+
+  statement {
+    sid = "CompleteSagaCallbacks"
+    actions = [
+      "states:SendTaskSuccess",
+      "states:SendTaskFailure",
+    ]
+    resources = ["*"]
+  }
 }
 
 resource "aws_iam_role_policy" "saga_lambda" {
