@@ -8,10 +8,11 @@ Rails.application.config.middleware.insert_before 0, Rack::Cors do
       'http://localhost:3000',
       'http://127.0.0.1:3000',
 
-      # Producción: Dominio o distribución de CloudFront del frontend
-      # Reemplaza con el dominio real cuando el Integrante 5 lo despliegue
-      %r{\Ahttps://.*\.cloudfront\.net\z},
-      %r{\Ahttps://(www\.)?cmlagb\.me\z}
+      # Producción: dominio oficial del frontend
+      'https://app.sofiaguerrero.me',
+
+      # Respaldo opcional para URL directa de CloudFront
+      %r{\Ahttps://.*\.cloudfront\.net\z}
     ]
 
     resource '*',

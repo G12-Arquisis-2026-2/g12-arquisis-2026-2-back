@@ -61,13 +61,28 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
 | [docs/documentacion_ia/](docs/documentacion_ia/) | Logs de uso de AI por integrante |
  | [docs/monitoreo-e2.md](docs/monitoreo-e2.md) | Cómo replicar el monitoreo (New Relic APM e infraestructura, logs) |
 
+## Alertas New Relic
+| Nombre | Query NRQL | Operador | Umbral | Ventana (for at least) | Donde mirar |
+| --- | --- | --- | --- |--- | --- | 
+| Wallet lenta | `SELECT percentile(duration, 95) FROM Span WHERE name LIKE '%wallet%' OR http.url LIKE '%wallet%'` | `above` (>) | 2.5 | 1 minute | Dashboard de observabilidad, logs estructurados del backend filtrando por `cycleId` y `swapId` |
+| Consumidor detenido | `SELECT count(*) OR 0 FROM Transaction WHERE name LIKE '%EventsController#create%' OR request.uri = '/events'` | `equals` (=)| 0 | 10 minutes | Estado del contenedor en EC2 y logs del contenedor, Pestaña **Auditoría (RF05)** en el frontend |
+| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM Metric WHERE metricName = 'ledger.delta'` | `above` (>)| 0 |  1 minute | Logs de reconciliación filtrando por `cycleId`,  consola de AWS Step Functions, pestaña **Auditoría (RF05)** en el frontend |
+| Saga atascada | `SELECT count(*) OR 0 FROM Log WHERE message LIKE '%saga%' OR message LIKE '%Step Functions%' OR message LIKE '%compensat%' AND level = 'ERROR'` | `above` (>)| 0 |  1 minute | Consola de **AWS Step Functions** , buscar la traza exacta en `StructuredLogger` |
+| Outbox con atraso | `SELECT max(outbox_oldest_pending_age_seconds) OR 0 FROM OutboxLag` | `above` (>)| 30 |  1 minute | Tabla `outbox` en PostgreSQL, Logs del worker despachador del outbox y conectividad de red hacia el broker AMQP / AWS Step Functions |
+
 ## Configuración
 
-Todas las variables están documentadas en [.env.example](.env.example). Las de la E2 son:
+Todas las variables están documentadas en [.env.example](.env.example). 
+Las de la E2 son:
 
 - `WALLET_URL`: URL de la wallet terminada en `/v1`
 - `CITY_API_KEY`: API key de la wallet (secreto)
 - `CYCLE_LENGTH_MINUTES=20`, `NEGOTIATION_WINDOW_MINUTES=15`, `REPORT_PERIOD_MINUTES=5`: ciclo de 20 minutos
+
+Las de la E3 son:
+- `NEW_RELIC_DISTRIBUTED_TRACING_ENABLED="true"`
+- `NEW_RELIC_APPLICATION_LOGGING_FORWARDING_ENABLED="true"`
+- `NEW_RELIC_WEBHOOK_SECRET="secreto-falso-new-relic"`
 
 Nunca subir `.env`, `.pem` ni la API key al repositorio.
 
