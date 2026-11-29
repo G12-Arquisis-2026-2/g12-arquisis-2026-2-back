@@ -312,3 +312,58 @@ resource "aws_budgets_budget" "serverless" {
   }
 }
 
+# ---------- New Relic: integración CloudWatch (API Polling) ----------
+locals {
+  newrelic_aws_account = "754728514883"
+  newrelic_external_id = "8584606"
+}
+
+data "aws_iam_policy_document" "newrelic_assume" {
+  statement {
+    actions = ["sts:AssumeRole"]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${local.newrelic_aws_account}:root"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "sts:ExternalId"
+      values   = [local.newrelic_external_id]
+    }
+  }
+}
+
+resource "aws_iam_role" "newrelic_integration" {
+  name               = "${local.prefix}-newrelic-integration"
+  description        = "New Relic lee metricas de CloudWatch (solo lectura)"
+  assume_role_policy = data.aws_iam_policy_document.newrelic_assume.json
+}
+
+resource "aws_iam_role_policy_attachment" "newrelic_readonly" {
+  for_each = toset([
+    "arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess",
+    "arn:aws:iam::aws:policy/AWSStepFunctionsReadOnlyAccess",
+    "arn:aws:iam::aws:policy/AWSLambda_ReadOnlyAccess",
+    "arn:aws:iam::aws:policy/AmazonDynamoDBReadOnlyAccess",
+  ])
+  role       = aws_iam_role.newrelic_integration.name
+  policy_arn = each.value
+}
+
+data "aws_iam_policy_document" "newrelic_tags" {
+  statement {
+    sid       = "LeerEtiquetas"
+    actions   = ["tag:GetResources"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "newrelic_tags" {
+  name   = "newrelic-tags"
+  role   = aws_iam_role.newrelic_integration.id
+  policy = data.aws_iam_policy_document.newrelic_tags.json
+}
+
+output "newrelic_integration_role_arn" {
+  value = aws_iam_role.newrelic_integration.arn
+}
