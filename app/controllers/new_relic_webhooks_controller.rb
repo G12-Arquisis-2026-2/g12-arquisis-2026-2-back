@@ -39,10 +39,10 @@ class NewRelicWebhooksController < ApplicationController
   
     def verify_webhook_secret!
       expected = ENV['NEW_RELIC_WEBHOOK_SECRET']
-      return if expected.blank?
-  
-      provided = request.headers['X-Webhook-Secret'] || params[:secret]
-      unless ActiveSupport::SecurityUtils.secure_compare(provided.to_s, expected.to_s)
+      provided = request.headers['X-Webhook-Secret']
+
+      if expected.blank? || provided.blank? ||
+         !ActiveSupport::SecurityUtils.secure_compare(provided, expected)
         render json: { error: 'UNAUTHORIZED_WEBHOOK' }, status: :unauthorized
       end
     end
