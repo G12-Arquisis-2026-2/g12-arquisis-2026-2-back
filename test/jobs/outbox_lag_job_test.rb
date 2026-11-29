@@ -37,7 +37,10 @@ class OutboxLagJobTest < ActiveSupport::TestCase
     assert_equal 1, attributes[:outbox_pending_count]
     assert_equal 0, attributes[:outbox_failed_last_hour]
     assert_equal "TK3", attributes[:cityId]
-    assert(@logs.any? { |line| line.include?("[OutboxLag] outbox_oldest_pending_age_seconds=") && line.include?("new_relic=registrado") })
+    line = lag_line
+    assert_equal "outbox_lag", line["message"]
+    assert line.key?("outbox_oldest_pending_age_seconds")
+    assert_match(/\Aregistrado/, line["new_relic"])
   end
 
   test "does not fail if New Relic is not available" do
@@ -45,14 +48,14 @@ class OutboxLagJobTest < ActiveSupport::TestCase
 
     run_job { |*| raise IOError, "sin new relic" }
 
-    assert(@logs.any? { |line| line.include?("new_relic=error:IOError") })
+    assert_equal "error:IOError", lag_line["new_relic"]
   end
 
   test "without an active agent it only logs" do
     run_job(agent_started: false)
 
     assert_empty @events
-    assert(@logs.any? { |line| line.include?("outbox_oldest_pending_age_seconds=0") && line.include?("new_relic=inactivo") })
+    assert_equal [0, "inactivo"], lag_line.values_at("outbox_oldest_pending_age_seconds", "new_relic")
   end
 
   test "runs every 15 seconds and a slow run never piles up the next ones" do
@@ -78,5 +81,10 @@ class OutboxLagJobTest < ActiveSupport::TestCase
   ensure
     owner.alias_method(name, backup)
     owner.remove_method(backup)
+  end
+
+  # la línea JSON de StructuredLogger
+  def lag_line
+    JSON.parse(@logs.find { |text| text.include?('"message":"outbox_lag"') })
   end
 end

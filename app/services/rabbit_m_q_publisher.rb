@@ -90,7 +90,7 @@ class RabbitMQPublisher
   end
 
   def self.enqueue(message, exchange, routing_key, reply_to_idpk)
-    OutboxMessage.create!(
+    row = OutboxMessage.create!(
       msg_id: message["msgId"],
       idpk: message["idpk"],
       message_type: message["type"],
@@ -99,7 +99,18 @@ class RabbitMQPublisher
       routing_key: routing_key,
       reply_to_idpk: reply_to_idpk
     )
+    log_enqueued(row)
     message["msgId"]
+  end
+
+  # Después del commit: así el log solo dice "encolado" si la fila de verdad quedó en la tabla.
+  # Un error del log no puede llegar al job: el cambio ya está guardado y un reintento lo duplicaría.
+  def self.log_enqueued(row)
+    ActiveRecord.after_all_transactions_commit do
+      StructuredLogger.info("outbox_enqueued", **row.log_fields, destination: row.destination)
+    rescue StandardError
+      nil
+    end
   end
 
   # Se exige una transacción "joinable": la de los tests (fixtures) no lo es, así que en un test
