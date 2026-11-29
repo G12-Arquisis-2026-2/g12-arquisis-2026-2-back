@@ -119,6 +119,7 @@ class SellMarketBidJob < ApplicationJob
 
   def publish_rejection(bid, reason, offer)
     reason ||= "OFFER_WITHDRAWN"
+    MarketFeed.bid_rejected(bid, reason: reason)
     data = {
       target: bid.bid_msg_id,
       offerId: bid.offer_id,

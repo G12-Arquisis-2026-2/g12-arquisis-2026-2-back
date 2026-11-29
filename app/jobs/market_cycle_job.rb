@@ -55,6 +55,7 @@ class MarketCycleJob < ApplicationJob
         )
         offer.save!
         RabbitMQPublisher.publish(offer_payload, to_market: true) if remaining.positive?
+        MarketFeed.offer_published(cycle_id: cycle.cycle_id, offer_id: offer_id, city_id: offer.city_id, quantity: remaining, price: price, own: true) if remaining.positive?
       elsif offer.remaining != remaining || offer.price_per_energy != price
         offer.update!(remaining: remaining, quantity: [offer.quantity, remaining].max, price_per_energy: price)
         RabbitMQPublisher.publish(
@@ -104,6 +105,7 @@ class MarketCycleJob < ApplicationJob
         raw_payload: candidate[:payload]
       )
       RabbitMQPublisher.publish(message, to_city: candidate[:city_id])
+      MarketFeed.bid_placed(message[:idpk])
     end
   end
 

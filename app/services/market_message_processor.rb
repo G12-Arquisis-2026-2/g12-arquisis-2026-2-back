@@ -58,6 +58,7 @@ class MarketMessageProcessor
       raw_payload: @payload
     )
     offer.save!
+    MarketFeed.offer_published(cycle_id: offer.cycle_id, offer_id: offer.offer_id, city_id: offer.city_id, quantity: offer.remaining, price: offer.price_per_energy, idpk: @payload["idpk"]) if @payload["type"] == "offer" && !offer.local?
     MarketCycleJob.perform_later(offer.cycle_id)
     offer
   end
@@ -84,6 +85,7 @@ class MarketMessageProcessor
       status: "pending",
       raw_payload: @payload
     )
+    MarketFeed.bid_placed(@payload.fetch("idpk"))
     SellMarketBidJob.perform_later(@payload.fetch("idpk"))
   end
 
@@ -92,6 +94,7 @@ class MarketMessageProcessor
     return true unless bid
 
     bid.update!(status: "rejected")
+    MarketFeed.bid_rejected(bid, reason: @payload["reason"])
     if @payload["reason"] == "QUANTITY_UNAVAILABLE" && @data["available"]
       MarketOffer.find_by(cycle_id: bid.cycle_id, city_id: bid.seller_city, offer_id: bid.offer_id)
                  &.update!(remaining: @data.fetch("available"))

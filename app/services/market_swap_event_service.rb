@@ -136,6 +136,7 @@ class MarketSwapEventService
   end
 
   def publish_bid_accepted(bid, token, expires_at)
+    MarketFeed.bid_accepted(bid)
     RabbitMQPublisher.publish(
       {
         type: "bid-accepted",
@@ -159,6 +160,7 @@ class MarketSwapEventService
     available = MarketOffer.find_by(cycle_id: bid.cycle_id, city_id: bid.seller_city, offer_id: bid.offer_id)
                              &.then { |offer| [offer.remaining - offer.reserved_quantity, 0].max } || 0
     reason = @event["reason"] == "MARKET_CLOSED" ? "MARKET_CLOSED" : "QUANTITY_UNAVAILABLE"
+    MarketFeed.bid_rejected(bid, reason: reason)
     RabbitMQPublisher.publish(
       {
         type: "bid-rejected",

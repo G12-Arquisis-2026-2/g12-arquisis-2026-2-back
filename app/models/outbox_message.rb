@@ -20,6 +20,20 @@ class OutboxMessage < ApplicationRecord
     where(status: "pending").where("locked_until IS NULL OR locked_until <= ? OR locked_by = ?", now, relay)
   }
 
+  # Campos de StructuredLogger (cycleId, swapId, idpk) y de la fila, para correlacionar en New Relic.
+  def log_fields
+    { cycle_id: payload["cycleId"], swap_id: payload.dig("data", "swapId"), idpk: idpk,
+      type: message_type, msgId: msg_id, outboxId: id }
+  end
+
+  # central, city.HGW, market.offer.TK3 o step_functions:seller
+  def destination
+    return "central" if exchange.blank? && routing_key.blank?
+    return "step_functions:#{routing_key}" if exchange == RabbitMQPublisher::SAGA_EXCHANGE
+
+    routing_key.presence || exchange
+  end
+
   # Atraso del outbox (ADR8, alerta "Outbox con atraso"). La edad usa el índice (status, created_at).
   def self.lag(now = Time.current)
     pending = where(status: "pending")

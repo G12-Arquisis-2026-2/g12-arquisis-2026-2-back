@@ -15,7 +15,10 @@ class OutboxController < ApplicationController
     return render json: { error: "relay is required" }, status: :unprocessable_entity if relay.blank?
 
     OutboxMessage.expire_late_reports!
-    render json: OutboxMessage.claim!(relay: relay, limit: BATCH_SIZE).map { |message| item(message) }
+    rows = OutboxMessage.claim!(relay: relay, limit: BATCH_SIZE)
+    # el relay pregunta cada 2 s: sin filas no se loguea
+    log_claimed(relay, rows)
+    render json: rows.map { |message| item(message) }
   end
 
   # GET /events/outbox/lag: lo mismo que se envía a New Relic, para verlo sin New Relic
@@ -43,10 +46,27 @@ class OutboxController < ApplicationController
     else return render json: { error: "status must be sent or failed" }, status: :unprocessable_entity
     end
 
+    log_result(message)
     render json: { id: message.id, status: message.status }
   end
 
   private
+
+  def log_claimed(relay, rows)
+    StructuredLogger.info("outbox_claimed", relay: relay, rows: rows.size) if rows.any?
+  rescue StandardError
+    nil
+  end
+
+  # la fila ya quedó marcada: si el log falla, el relay igual recibe 200 (si no, la reenviaría)
+  def log_result(message)
+    fields = message.log_fields.merge(destination: message.destination)
+    return StructuredLogger.info("outbox_sent", **fields) if message.status == "sent"
+
+    StructuredLogger.warn("outbox_failed", **fields, reason: message.error)
+  rescue StandardError
+    nil
+  end
 
   def item(message)
     message.slice(:id, :payload, :exchange, :routing_key)

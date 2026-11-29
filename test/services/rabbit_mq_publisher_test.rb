@@ -285,6 +285,26 @@ class RabbitMQPublisherTest < ActiveSupport::TestCase
 
     assert resend_bid_reply_outbox(bid.merge("msgId" => SecureRandom.uuid).symbolize_keys)
   end
+  # --- log estructurado del mensaje encolado ---
+
+  test "the enqueued row is logged after the commit, with its destination, and not at all after a rollback" do
+    logs = structured_logs do
+      ApplicationRecord.transaction do
+        RabbitMQPublisher.publish({ type: "bid", cycleId: "cycle-9", data: {} }, to_city: "HGW")
+        RabbitMQPublisher.start_saga(role: :seller, name: "idpk-saga-1", input: {})
+        raise ActiveRecord::Rollback
+      end
+      publish_outbox({ type: "bid", cycleId: "cycle-9", data: {} }, to_city: "HGW")
+      ApplicationRecord.transaction { RabbitMQPublisher.start_saga(role: :seller, name: "idpk-saga-2", input: {}) }
+    end
+
+    bid = OutboxMessage.find_by!(message_type: "bid")
+    lines = logs.select { |line| line["message"] == "outbox_enqueued" }
+    assert_equal [%w[bid city.HGW], %w[saga-start step_functions:seller]], lines.map { |line| line.values_at("type", "destination") }
+    assert_equal [bid.id, "cycle-9", bid.idpk], lines.first.values_at("outboxId", "cycleId", "idpk")
+    assert_equal "idpk-saga-2", lines.last["idpk"]
+  end
+
   # --- inicio de sagas (AD7 / ADR8) ---
 
   def start_saga(**args)
@@ -339,5 +359,18 @@ class RabbitMQPublisherTest < ActiveSupport::TestCase
 
     assert start_saga(role: "buyer", name: "a" * 80, input: {})
     assert_equal 1, OutboxMessage.count
+  end
+
+  # líneas JSON de StructuredLogger escritas mientras corre el bloque
+  def structured_logs
+    lines = []
+    logger = Rails.logger
+    Rails.logger = ActiveSupport::Logger.new(StringIO.new).tap do |fake|
+      fake.define_singleton_method(:add) { |_severity, message = nil, progname = nil| lines << (message || progname).to_s }
+    end
+    yield
+    lines.filter_map { |text| JSON.parse(text) rescue nil }
+  ensure
+    Rails.logger = logger
   end
 end
