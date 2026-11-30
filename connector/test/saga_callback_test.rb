@@ -355,7 +355,10 @@ class SagaCallbackTest < Minitest::Test
       asl = JSON.parse(
         File.read(File.expand_path(test_case.fetch(:asl_path), __dir__))
       )
-      paths = asl.dig('States', test_case.fetch(:choice), 'Choices').map { |choice| choice.fetch('Variable') }
+      # las reglas Not (guardas IsPresent) también leen un JSONPath del evento
+      paths = asl.dig('States', test_case.fetch(:choice), 'Choices')
+                 .map { |choice| choice.key?('Not') ? choice.fetch('Not').fetch('Variable') : choice.fetch('Variable') }
+                 .uniq
 
       paths.each do |path|
         expected_value = test_case.fetch(:present)[path]

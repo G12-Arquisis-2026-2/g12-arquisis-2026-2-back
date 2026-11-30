@@ -1043,10 +1043,14 @@ class SagaDefinitionTest < Minitest::Test
       ["$.closureEvent.type", "swap-expired", "Compensar"],
       ["$.closureEvent.type", "swap-rejected", "Compensar"]
     ], seller.dig("States", "EvaluarCierre", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    accept_choices = buyer.dig("States", "EvaluarAceptacion", "Choices")
+    assert_equal({ "Not" => { "Variable" => "$.acceptEvent.type", "IsPresent" => true }, "Next" => "Reconciliar" },
+                 accept_choices.first)
     assert_equal [
       ["$.acceptEvent.type", "swap-settled", "Reconciliar"],
       ["$.acceptEvent.type", "swap-rejected", "Rechazado"]
-    ], buyer.dig("States", "EvaluarAceptacion", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    ], accept_choices.drop(1).map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    assert_equal "Reconciliar", buyer.dig("States", "EvaluarAceptacion", "Default")
   end
 
   def test_lambda_result_choices_and_callback_retries_follow_contracts
