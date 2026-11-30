@@ -1,6 +1,7 @@
 require "json"
 require "minitest/autorun"
 require_relative "../handler"
+require_relative "../../../../connector/test/support/samples"
 
 class SagaHandlerTest < Minitest::Test
   class TokenStore
@@ -35,18 +36,41 @@ class SagaHandlerTest < Minitest::Test
   end
 
   class Wallet
-    attr_reader :calls, :events
+    attr_reader :calls, :events, :get_calls
 
-    def initialize(response, events = [])
+    def initialize(response, events = [], get_response: EnergySharkSaga::Response.new(
+      status: 200, body: '{"status":"settled"}', headers: {}
+    ))
       @response = response
       @events = events
       @calls = []
+      @get_response = get_response
+      @get_calls = []
     end
 
     def post(**arguments)
       @events << :wallet_called
       @calls << arguments
       @response
+    end
+
+    def get(**arguments)
+      @get_calls << arguments
+      @get_response
+    end
+  end
+
+  class TokenVerifier
+    attr_reader :calls
+
+    def initialize(result: { "valid" => true })
+      @result = result
+      @calls = []
+    end
+
+    def verify(**arguments)
+      @calls << arguments
+      @result
     end
   end
 
@@ -71,6 +95,7 @@ class SagaHandlerTest < Minitest::Test
     @callbacks = Callback.new
     @wallet = Wallet.new(EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}), @events)
     @broker = Broker.new(@events)
+    @token_verifier = TokenVerifier.new
     @handler = handler
   end
 
@@ -191,6 +216,151 @@ class SagaHandlerTest < Minitest::Test
     assert_equal "SWAP_NOT_PROPOSED", @callbacks.failures.first[:error]
   end
 
+  def test_verify_checks_swap_claims_and_returns_accept_idpk_for_the_next_state
+    @token_verifier = TokenVerifier.new
+    @handler = handler
+    input = {
+      "cityId" => "HGW",
+      "cycleId" => "cycle-1",
+      "data" => {
+        "bidIdpk" => "bid-idpk",
+        "swapId" => "swap-1",
+        "swapToken" => "signed-token",
+        "offerId" => "offer-1",
+        "quantity" => 40,
+        "amount" => 800
+      }
+    }
+
+    result = @handler.verify(input)
+
+    assert_equal(
+      { token: "signed-token", swap_id: "swap-1", seller_city: "HGW", offer_id: "offer-1",
+        quantity: 40, amount: 800.0 },
+      @token_verifier.calls.first
+    )
+    assert_equal true, result.fetch("valid")
+    assert_match(/\A[0-9a-f-]{36}\z/, result.fetch("acceptIdpk"))
+    assert_equal "cycle-1", JSON.parse(@logs.last).fetch("cycleId")
+  end
+
+  def test_verify_invalid_token_returns_valid_false_and_reason
+    @token_verifier = TokenVerifier.new(result: { "valid" => false, "reason" => "invalid_signature" })
+    @handler = handler
+    input = {
+      "cityId" => "HGW",
+      "data" => {
+        "bidIdpk" => "bid-idpk",
+        "swapId" => "swap-1",
+        "swapToken" => "invalid-token",
+        "offerId" => "offer-1",
+        "quantity" => 40,
+        "amount" => 800
+      }
+    }
+
+    result = @handler.verify(input)
+    assert_equal({ "valid" => false, "reason" => "invalid_signature" }, result)
+    assert_equal "verification_failed", JSON.parse(@logs.last).fetch("outcome")
+    assert_equal "invalid_signature", JSON.parse(@logs.last).fetch("reason")
+  end
+
+  def test_verify_missing_token_returns_malformed_token_without_raising
+    @token_verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: -> { raise "JWKS should not be requested for an empty token" }
+    )
+    @handler = handler
+    input = {
+      "cityId" => "HGW",
+      "data" => {
+        "bidIdpk" => "bid-idpk",
+        "swapId" => "swap-1",
+        "offerId" => "offer-1",
+        "quantity" => 40,
+        "amount" => 800
+      }
+    }
+
+    assert_equal(
+      { "valid" => false, "reason" => "malformed_token" },
+      @handler.verify(input)
+    )
+  end
+
+  def test_verify_uses_seller_city_from_real_bid_accepted_envelope
+    event = Samples.message("bid-accepted")
+    event["data"]["swapToken"] = "signed-token"
+    event["data"]["bidIdpk"] = "bid-idpk"
+    @token_verifier = TokenVerifier.new
+    @handler = handler
+
+    result = @handler.verify(event)
+
+    assert_equal "HGW", @token_verifier.calls.first.fetch(:seller_city)
+    refute event.dig("data").key?("sellerCity")
+    assert_equal true, result.fetch("valid")
+  end
+
+  def test_reconcile_gets_swap_and_returns_wallet_status_for_saga
+    @wallet = Wallet.new(
+      EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
+      [],
+      get_response: EnergySharkSaga::Response.new(
+        status: 200, body: '{"status":"settled","id":"swap-1"}', headers: {}
+      )
+    )
+    @handler = handler
+
+    result = @handler.reconcile(
+      "cycleId" => "cycle-1",
+      "acceptIdpk" => "accept-1",
+      "data" => { "swapId" => "swap-1" }
+    )
+
+    assert_equal [{ path: "/swaps/swap-1" }], @wallet.get_calls
+    assert_equal "settled", result.fetch("status")
+    refute_nil result.fetch("status")
+    assert_equal 200, result.fetch("httpStatus")
+    assert_equal({ "status" => "settled", "swapId" => "swap-1", "httpStatus" => 200 }, result)
+    assert_equal "accept-1", JSON.parse(@logs.last).fetch("idpk")
+  end
+
+  def test_reconcile_returns_not_found_for_wallet_404
+    @wallet = Wallet.new(
+      EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
+      [],
+      get_response: EnergySharkSaga::Response.new(status: 404, body: '{"error":"not found"}', headers: {})
+    )
+    @handler = handler
+
+    result = @handler.reconcile("data" => { "swapId" => "swap-1", "swapToken" => "must-not-leak" })
+
+    assert_equal "not_found", result.fetch("status")
+    assert_equal "swap-1", result.fetch("swapId")
+    assert_equal 404, result.fetch("httpStatus")
+    assert_equal %w[httpStatus status swapId], result.keys.sort
+    refute_nil result.fetch("status")
+    refute_includes result.to_json, "must-not-leak"
+    assert_equal 1, @wallet.get_calls.length
+  end
+
+  def test_reconcile_raises_wallet_permanent_for_wallet_401
+    @wallet = Wallet.new(
+      EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
+      [],
+      get_response: EnergySharkSaga::Response.new(status: 401, body: "{}", headers: {})
+    )
+    @handler = handler
+
+    error = assert_raises(EnergySharkSaga::WalletRequestError) do
+      @handler.reconcile("data" => { "swapId" => "swap-1" })
+    end
+
+    assert_equal "WalletPermanent", error.error_name
+    assert_equal 1, @wallet.get_calls.length
+  end
+
   def test_notify_saves_the_closure_token_before_publishing_the_accepted_swap
     event = {
       "input" => {
@@ -264,14 +434,427 @@ class SagaHandlerTest < Minitest::Test
     assert_equal ["same-key", "same-key"], gateway.keys
   end
 
+  def test_wallet_get_honors_retry_after_and_preserves_response_status
+    responses = [
+      EnergySharkSaga::Response.new(status: 429, body: "{}", headers: { "retry-after" => "3" }),
+      EnergySharkSaga::Response.new(status: 200, body: '{"status":"settled"}', headers: {})
+    ]
+    sleeps = []
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      attr_reader :paths
+
+      def initialize(responses, **arguments)
+        super(**arguments)
+        @responses = responses
+        @paths = []
+      end
+
+      private
+
+      def perform_get(path)
+        @paths << path
+        @responses.shift
+      end
+    end.new(
+      responses,
+      base_url: "https://wallet.example",
+      api_key: "test-key",
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    result = gateway.get(path: "/swaps/swap-1")
+
+    assert_equal [3.0], sleeps
+    assert_equal ["/swaps/swap-1", "/swaps/swap-1"], gateway.paths
+    assert_equal 200, result.status
+  end
+
+  def test_wallet_get_retries_gateway_errors_with_bounded_backoff
+    responses = [
+      EnergySharkSaga::Response.new(status: 502, body: "{}", headers: {}),
+      EnergySharkSaga::Response.new(status: 200, body: "{}", headers: {}),
+      EnergySharkSaga::Response.new(status: 200, body: "{}", headers: {})
+    ]
+    sleeps = []
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      attr_reader :calls
+
+      def initialize(responses, **arguments)
+        super(**arguments)
+        @responses = responses
+        @calls = 0
+      end
+
+      private
+
+      def perform_get(_path)
+        @calls += 1
+        @responses.shift
+      end
+    end.new(
+      responses,
+      base_url: "https://wallet.example",
+      api_key: "test-key",
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    assert_equal 200, gateway.get(path: "/swaps/swap-1").status
+    assert_equal [1], sleeps
+    assert_equal 2, gateway.calls
+  end
+
+  def test_wallet_get_does_not_retry_retry_after_beyond_lambda_budget
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      attr_reader :calls
+
+      def initialize(response, **arguments)
+        super(**arguments)
+        @response = response
+        @calls = 0
+      end
+
+      private
+
+      def perform_get(_path)
+        @calls += 1
+        @response
+      end
+    end.new(
+      EnergySharkSaga::Response.new(status: 429, body: "{}", headers: { "retry-after" => "30" }),
+      base_url: "https://wallet.example",
+      api_key: "test-key"
+    )
+
+    error = assert_raises(EnergySharkSaga::Wallet429) { gateway.get(path: "/swaps/swap-1") }
+
+    assert_equal "Wallet429", error.error_name
+    assert_equal 1, gateway.calls
+  end
+
+  def test_wallet_get_retries_once_and_caps_total_retry_delay_at_four_seconds
+    responses = [
+      EnergySharkSaga::Response.new(status: 429, body: "{}", headers: { "retry-after" => "4" }),
+      EnergySharkSaga::Response.new(status: 502, body: "{}", headers: {}),
+      EnergySharkSaga::Response.new(status: 200, body: "{}", headers: {})
+    ]
+    sleeps = []
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      attr_reader :calls
+
+      def initialize(responses, **arguments)
+        super(**arguments)
+        @responses = responses
+        @calls = 0
+      end
+
+      private
+
+      def perform_get(_path)
+        @calls += 1
+        @responses.shift
+      end
+    end.new(
+      responses,
+      base_url: "https://wallet.example",
+      api_key: "test-key",
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    assert_equal 502, gateway.get(path: "/swaps/swap-1").status
+    assert_equal [4], sleeps
+    assert_equal 2, gateway.calls
+  end
+
+  def test_wallet_get_raises_wallet_429_without_waiting_when_retry_after_exceeds_budget
+    sleeps = []
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      attr_reader :calls
+
+      def initialize(response, **arguments)
+        super(**arguments)
+        @response = response
+        @calls = 0
+      end
+
+      private
+
+      def perform_get(_path)
+        @calls += 1
+        @response
+      end
+    end.new(
+      EnergySharkSaga::Response.new(status: 429, body: "{}", headers: { "retry-after" => "5" }),
+      base_url: "https://wallet.example",
+      api_key: "test-key",
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    error = assert_raises(EnergySharkSaga::Wallet429) do
+      gateway.get(path: "/swaps/swap-1")
+    end
+
+    assert_equal "Wallet429", error.error_name
+    assert_empty sleeps
+    assert_equal 1, gateway.calls
+  end
+
+  def test_wallet_get_returns_401_and_404_without_retry
+    [401, 404].each do |status|
+      gateway = Class.new(EnergySharkSaga::WalletGateway) do
+        attr_reader :calls
+
+        def initialize(response, **arguments)
+          super(**arguments)
+          @response = response
+          @calls = 0
+        end
+
+        private
+
+        def perform_get(_path)
+          @calls += 1
+          @response
+        end
+      end.new(
+        EnergySharkSaga::Response.new(status: status, body: "{}", headers: {}),
+        base_url: "https://wallet.example",
+        api_key: "test-key"
+      )
+
+      assert_equal status, gateway.get(path: "/swaps/swap-1").status
+      assert_equal 1, gateway.calls
+    end
+  end
+
+  def test_wallet_token_verifier_validates_es256_signature_and_claims
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    jwk = JWT::JWK.new(key, kid: "wallet-key").export
+    now = Time.now.utc
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "HGW",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => "offer-1",
+      "exp" => now.to_i + 60
+    }
+    token = JWT.encode(claims, key, "ES256", { kid: "wallet-key" })
+    fetches = 0
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example/v1",
+      jwks_fetcher: -> { fetches += 1; { "keys" => [jwk] } },
+      clock: -> { now }
+    )
+
+    assert_equal({ "valid" => true }, verifier.verify(
+      token: token,
+      swap_id: "swap-1",
+      seller_city: "HGW",
+      offer_id: "offer-1",
+      quantity: 40,
+      amount: 800.0
+    ))
+    assert_equal({ "valid" => true }, verifier.verify(
+      token: token,
+      swap_id: "swap-1",
+      seller_city: "HGW",
+      offer_id: "offer-1",
+      quantity: 40,
+      amount: 800
+    ))
+    assert_equal 1, fetches
+  end
+
+  def test_wallet_token_verifier_returns_reason_codes_for_invalid_claims
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    other_key = OpenSSL::PKey::EC.generate("prime256v1")
+    jwk = JWT::JWK.new(key, kid: "wallet-key").export
+    now = Time.now.utc
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "HGW",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => "offer-1",
+      "exp" => now.to_i + 60
+    }
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: -> { { "keys" => [jwk] } },
+      clock: -> { now }
+    )
+    valid_token = JWT.encode(claims, key, "ES256", { kid: "wallet-key" })
+    bad_signature = JWT.encode(claims, other_key, "ES256", { kid: "wallet-key" })
+
+    assert_equal({ "valid" => false, "reason" => "invalid_signature" }, verifier.verify(
+      token: bad_signature, swap_id: "swap-1", seller_city: "HGW",
+      offer_id: "offer-1", quantity: 40, amount: 800
+    ))
+    assert_equal({ "valid" => false, "reason" => "subject_mismatch" }, verifier.verify(
+      token: valid_token, swap_id: "different-swap", seller_city: "HGW",
+      offer_id: "offer-1", quantity: 40, amount: 800
+    ))
+
+    cases = [
+      [claims.merge("proposer" => "COR"), "proposer_mismatch"],
+      [claims.merge("give" => { "asset" => "CR", "amount" => 40 }), "give_mismatch"],
+      [claims.merge("give" => { "asset" => "KWH", "amount" => 41 }), "give_mismatch"],
+      [claims.merge("take" => { "asset" => "KWH", "amount" => 800 }), "take_mismatch"],
+      [claims.merge("take" => { "asset" => "CR", "amount" => 801 }), "take_mismatch"],
+      [claims.merge("memo" => "different-offer"), "memo_mismatch"],
+      [claims.merge("exp" => now.to_i - 1), "expired_token"],
+      [claims.except("exp"), "expired_or_missing_exp"]
+    ]
+    cases.each do |invalid_claims, reason|
+      invalid_token = JWT.encode(invalid_claims, key, "ES256", { kid: "wallet-key" })
+      result = verifier.verify(
+        token: invalid_token, swap_id: "swap-1", seller_city: "HGW",
+        offer_id: "offer-1", quantity: 40, amount: 800
+      )
+      assert_equal({ "valid" => false, "reason" => reason }, result)
+    end
+  end
+
+  def test_wallet_token_verifier_rejects_hs256_none_and_malformed_tokens_without_raising
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    jwk = JWT::JWK.new(key, kid: "wallet-key").export
+    now = Time.now.utc
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "HGW",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => "offer-1",
+      "exp" => now.to_i + 60
+    }
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: -> { { "keys" => [jwk] } },
+      clock: -> { now }
+    )
+    tokens = [
+      [JWT.encode(claims, "test-secret", "HS256"), "invalid_algorithm"],
+      [JWT.encode(claims, nil, "none"), "invalid_algorithm"],
+      ["not-a-jwt", "malformed_token"],
+      [JWT.encode(claims.except("exp"), key, "ES256", { kid: "wallet-key" }), "expired_or_missing_exp"]
+    ]
+
+    tokens.each do |token, reason|
+      result = verifier.verify(
+        token: token, swap_id: "swap-1", seller_city: "HGW",
+        offer_id: "offer-1", quantity: 40, amount: 800
+      )
+      assert_equal({ "valid" => false, "reason" => reason }, result)
+    end
+  end
+
+  def test_wallet_token_verifier_refreshes_jwks_once_for_unknown_kid
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    initial_key = OpenSSL::PKey::EC.generate("prime256v1")
+    jwk = JWT::JWK.new(key, kid: "new-key").export
+    initial_jwk = JWT::JWK.new(initial_key, kid: "old-key").export
+    now = Time.now.utc
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "HGW",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => "offer-1",
+      "exp" => now.to_i + 60
+    }
+    token = JWT.encode(claims, key, "ES256", { kid: "new-key" })
+    fetches = 0
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: lambda {
+        fetches += 1
+        { "keys" => [fetches == 1 ? initial_jwk : jwk] }
+      },
+      clock: -> { now }
+    )
+
+    result = verifier.verify(
+      token: token, swap_id: "swap-1", seller_city: "HGW",
+      offer_id: "offer-1", quantity: 40, amount: 800
+    )
+
+    assert_equal({ "valid" => true }, result)
+    assert_equal 2, fetches
+  end
+
+  def test_wallet_token_verifier_raises_only_for_jwks_infrastructure_failure
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: -> { raise Net::ReadTimeout }
+    )
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    token = JWT.encode({ "exp" => Time.now.to_i + 60 }, key, "ES256", { kid: "key-1" })
+
+    error = assert_raises(EnergySharkSaga::WalletRequestError) do
+      verifier.verify(
+        token: token,
+        swap_id: "swap-1",
+        seller_city: "HGW",
+        offer_id: "offer-1",
+        quantity: 40,
+        amount: 800
+      )
+    end
+    assert_equal "WalletTransient", error.error_name
+  end
+
+  def test_wallet_token_verifier_returns_unknown_kid_after_one_jwks_refresh
+    key = OpenSSL::PKey::EC.generate("prime256v1")
+    initial_key = OpenSSL::PKey::EC.generate("prime256v1")
+    initial_jwk = JWT::JWK.new(initial_key, kid: "old-key").export
+    now = Time.now.utc
+    token = JWT.encode({ "exp" => now.to_i + 60 }, key, "ES256", { kid: "unknown-key" })
+    fetches = 0
+    verifier = EnergySharkSaga::WalletTokenVerifier.new(
+      wallet_url: "https://wallet.example",
+      jwks_fetcher: -> { fetches += 1; { "keys" => [initial_jwk] } },
+      clock: -> { now }
+    )
+
+    result = verifier.verify(
+      token: token, swap_id: "swap-1", seller_city: "HGW",
+      offer_id: "offer-1", quantity: 40, amount: 800
+    )
+
+    assert_equal({ "valid" => false, "reason" => "unknown_kid" }, result)
+    assert_equal 2, fetches
+  end
+
+  def test_default_handler_is_memoized
+    original = EnergySharkSaga.instance_variable_get(:@default_handler)
+    EnergySharkSaga.remove_instance_variable(:@default_handler) if EnergySharkSaga.instance_variable_defined?(:@default_handler)
+    previous_env = %w[AWS_REGION TASK_TOKENS_TABLE WALLET_URL AWS_EC2_METADATA_DISABLED].to_h do |key|
+      [key, ENV[key]]
+    end
+    ENV["AWS_REGION"] = "us-east-2"
+    ENV["TASK_TOKENS_TABLE"] = "energyshark-task-tokens"
+    ENV["WALLET_URL"] = "https://wallet.example/v1"
+    ENV["AWS_EC2_METADATA_DISABLED"] = "true"
+
+    assert_same EnergySharkSaga.default_handler, EnergySharkSaga.default_handler
+  ensure
+    if original
+      EnergySharkSaga.instance_variable_set(:@default_handler, original)
+    elsif EnergySharkSaga.instance_variable_defined?(:@default_handler)
+      EnergySharkSaga.remove_instance_variable(:@default_handler)
+    end
+    previous_env&.each { |key, value| value ? ENV[key] = value : ENV.delete(key) }
+  end
+
   private
 
-  def handler
+  def handler(token_verifier: @token_verifier)
     EnergySharkSaga::TaskHandler.new(
       token_store: @tokens,
       callbacks: @callbacks,
       wallet_factory: -> { @wallet },
       broker_factory: -> { @broker },
+      token_verifier: token_verifier,
       clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) },
       logger: ->(message) { @logs << message }
     )

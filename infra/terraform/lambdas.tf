@@ -4,6 +4,8 @@ locals {
     avisar          = "avisar"
     cancelar        = "cancelar"
     aceptar         = "aceptar"
+    verificar       = "verificar"
+    reconciliar     = "reconciliar"
   }
   saga_lambda_package = "${path.module}/../lambdas/saga/dist/saga.zip"
 }

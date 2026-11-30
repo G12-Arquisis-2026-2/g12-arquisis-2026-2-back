@@ -1,4 +1,6 @@
 require "digest"
+require "base64"
+require "bigdecimal"
 require "json"
 require "net/http"
 require "openssl"
@@ -9,6 +11,7 @@ require "timeout"
 require "uri"
 
 require "bundler/setup" if File.directory?(File.join(__dir__, "vendor", "bundle"))
+require "jwt"
 
 module EnergySharkSaga
   IDPK_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341".freeze
@@ -16,6 +19,16 @@ module EnergySharkSaga
   TASK_TOKEN_TTL_SECONDS = 3600
   MAX_THROTTLE_RETRIES = 1
   MAX_RETRY_AFTER_SECONDS = 840
+  MAX_RECONCILE_RETRY_AFTER_SECONDS = 4
+  MAX_RECONCILE_RETRY_DELAY_SECONDS = 4
+  RECONCILE_BACKOFF_SECONDS = [1].freeze
+  RECONCILE_MAX_RETRIES = 1
+  RECONCILE_REQUEST_TIMEOUT_SECONDS = 4
+  RECONCILE_WALLET_FACTORY_TIMEOUT_SECONDS = 3
+  RECONCILE_TOTAL_TIMEOUT_SECONDS = 15
+  JWKS_CACHE_SECONDS = 3600
+  JWKS_OPEN_TIMEOUT_SECONDS = 2
+  JWKS_READ_TIMEOUT_SECONDS = 3
 
   Response = Struct.new(:status, :body, :headers, keyword_init: true)
 
@@ -25,6 +38,12 @@ module EnergySharkSaga
     def initialize(error_name, message)
       @error_name = error_name
       super(message)
+    end
+  end
+
+  class Wallet429 < WalletRequestError
+    def initialize(message)
+      super("Wallet429", message)
     end
   end
 
@@ -40,7 +59,8 @@ module EnergySharkSaga
       Errno::EHOSTUNREACH,
       Errno::EPIPE,
       OpenSSL::SSL::SSLError,
-      SocketError
+      SocketError,
+      Timeout::Error
     ].freeze
 
     def initialize(base_url:, api_key:, sleeper: ->(seconds) { sleep(seconds) }, clock: -> { Time.now.utc })
@@ -71,6 +91,53 @@ module EnergySharkSaga
       raise WalletRequestError.new("WalletTransient", error.class.name)
     end
 
+    def get(path:)
+      retries = 0
+      total_retry_delay = 0
+
+      loop do
+        response = perform_get(path)
+        if response.status == 429
+          delay = retry_after_seconds(response.headers["retry-after"])
+          raise Wallet429.new("Retry-After excede el presupuesto de reconciliación") if
+            delay > MAX_RECONCILE_RETRY_AFTER_SECONDS ||
+            total_retry_delay + delay > MAX_RECONCILE_RETRY_DELAY_SECONDS
+
+          if retries < RECONCILE_MAX_RETRIES
+            @sleeper.call(delay)
+            total_retry_delay += delay
+            retries += 1
+            next
+          end
+        end
+
+        if [502, 503, 504].include?(response.status) && retries < RECONCILE_MAX_RETRIES
+          delay = RECONCILE_BACKOFF_SECONDS.fetch(retries)
+          return response if total_retry_delay + delay > MAX_RECONCILE_RETRY_DELAY_SECONDS
+
+          @sleeper.call(delay)
+          total_retry_delay += delay
+          retries += 1
+          next
+        end
+
+        return response
+      rescue *NETWORK_ERRORS => error
+        if retries < RECONCILE_MAX_RETRIES
+          delay = RECONCILE_BACKOFF_SECONDS.fetch(retries)
+          raise WalletRequestError.new("WalletTransient", error.class.name) if
+            total_retry_delay + delay > MAX_RECONCILE_RETRY_DELAY_SECONDS
+
+          @sleeper.call(delay)
+          total_retry_delay += delay
+          retries += 1
+          next
+        end
+
+        raise WalletRequestError.new("WalletTransient", error.class.name)
+      end
+    end
+
     private
 
     def perform_post(path, payload, idempotency_key)
@@ -86,6 +153,24 @@ module EnergySharkSaga
       http.open_timeout = 5
       http.read_timeout = 10
       raw = http.request(request)
+
+      Response.new(
+        status: raw.code.to_i,
+        body: raw.body.to_s,
+        headers: raw.each_header.to_h
+      )
+    end
+
+    def perform_get(path)
+      uri = URI.join("#{@base_url}/", path.delete_prefix("/"))
+      request = Net::HTTP::Get.new(uri)
+      request["X-Api-Key"] = @api_key
+
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = RECONCILE_REQUEST_TIMEOUT_SECONDS
+      http.read_timeout = RECONCILE_REQUEST_TIMEOUT_SECONDS
+      raw = Timeout.timeout(RECONCILE_REQUEST_TIMEOUT_SECONDS) { http.request(request) }
 
       Response.new(
         status: raw.code.to_i,
@@ -175,6 +260,127 @@ module EnergySharkSaga
     end
   end
 
+  class WalletTokenVerifier
+    NETWORK_ERRORS = WalletGateway::NETWORK_ERRORS.freeze
+
+    def initialize(wallet_url:, jwks_fetcher: nil, clock: -> { Time.now.utc })
+      @jwks_uri = URI.join("#{wallet_url.to_s.chomp("/")}/", "/.well-known/jwks.json")
+      @jwks_fetcher = jwks_fetcher || method(:fetch_jwks)
+      @clock = clock
+      @cached_jwks = nil
+      @jwks_expires_at = nil
+      @jwks_mutex = Mutex.new
+    end
+
+    def verify(token:, swap_id:, seller_city:, offer_id:, quantity:, amount:)
+      header = token_header(token)
+      return invalid("malformed_token") unless header
+      return invalid("invalid_algorithm") unless header["alg"] == "ES256"
+
+      key_set = jwks
+      kid = header["kid"]
+      if kid && !key_set.keys.any? { |key| key.kid == kid }
+        key_set = jwks(force_refresh: true)
+        return invalid("unknown_kid") unless key_set.keys.any? { |key| key.kid == kid }
+      end
+
+      claims = begin
+        decoded, = JWT.decode(token, nil, true, algorithms: ["ES256"], jwks: key_set)
+        decoded
+      rescue JWT::ExpiredSignature
+        return invalid("expired_token")
+      rescue JWT::VerificationError
+        return invalid("invalid_signature")
+      rescue JWT::IncorrectAlgorithm
+        return invalid("invalid_algorithm")
+      rescue JWT::JWKError => error
+        raise WalletRequestError.new("JWKSUnavailable", "JWKS key could not be used: #{error.class.name}")
+      rescue JWT::DecodeError
+        return invalid("malformed_token")
+      end
+
+      validate_claims(
+        claims,
+        swap_id: swap_id,
+        seller_city: seller_city,
+        offer_id: offer_id,
+        quantity: quantity,
+        amount: amount
+      )
+    end
+
+    private
+
+    def jwks(force_refresh: false)
+      @jwks_mutex.synchronize do
+        return @cached_jwks if !force_refresh && @cached_jwks && @jwks_expires_at > @clock.call
+
+        @cached_jwks = JWT::JWK::Set.new(@jwks_fetcher.call)
+        @jwks_expires_at = @clock.call + JWKS_CACHE_SECONDS
+        @cached_jwks
+      end
+    rescue WalletRequestError
+      raise
+    rescue *NETWORK_ERRORS => error
+      raise WalletRequestError.new("WalletTransient", "JWKS request failed: #{error.class.name}")
+    rescue StandardError => error
+      raise WalletRequestError.new("JWKSUnavailable", "JWKS response could not be used: #{error.class.name}")
+    end
+
+    def fetch_jwks
+      http = Net::HTTP.new(@jwks_uri.host, @jwks_uri.port)
+      http.use_ssl = @jwks_uri.scheme == "https"
+      http.open_timeout = JWKS_OPEN_TIMEOUT_SECONDS
+      http.read_timeout = JWKS_READ_TIMEOUT_SECONDS
+      response = http.get(@jwks_uri.request_uri)
+      unless response.is_a?(Net::HTTPSuccess)
+        error_name = response.code.to_i == 429 || response.code.to_i >= 500 ? "WalletTransient" : "WalletPermanent"
+        raise WalletRequestError.new(error_name, "JWKS request failed with HTTP #{response.code}")
+      end
+
+      parsed = JSON.parse(response.body)
+      raise JWT::DecodeError, "JWKS response must contain a keys array" unless parsed.is_a?(Hash) && parsed["keys"].is_a?(Array)
+
+      parsed
+    end
+
+    def token_header(token)
+      parts = token.to_s.split(".", -1)
+      return unless parts.length == 3 && !parts[0].empty? && !parts[1].empty?
+
+      header = JSON.parse(Base64.urlsafe_decode64(parts[0]))
+      header if header.is_a?(Hash)
+    rescue ArgumentError, JSON::ParserError
+      nil
+    end
+
+    def validate_claims(claims, swap_id:, seller_city:, offer_id:, quantity:, amount:)
+      return invalid("malformed_token") unless claims.is_a?(Hash)
+      return invalid("subject_mismatch") unless claims["sub"] == swap_id
+      return invalid("proposer_mismatch") unless claims["proposer"] == seller_city
+      return invalid("give_mismatch") unless amount_matches?(claims["give"], "KWH", quantity)
+      return invalid("take_mismatch") unless amount_matches?(claims["take"], "CR", amount)
+      return invalid("memo_mismatch") unless claims["memo"] == offer_id
+      return invalid("expired_or_missing_exp") unless claims["exp"].is_a?(Numeric) && claims["exp"] > @clock.call.to_i
+
+      { "valid" => true }
+    end
+
+    def invalid(reason)
+      { "valid" => false, "reason" => reason }
+    end
+
+    def amount_matches?(claim, asset, expected)
+      return false unless claim.is_a?(Hash) && claim["asset"] == asset
+
+      actual = BigDecimal(claim.fetch("amount").to_s)
+      target = BigDecimal(expected.to_s)
+      actual.finite? && target.finite? && actual == target
+    rescue KeyError, ArgumentError, TypeError
+      false
+    end
+  end
+
   class ConfirmedBrokerPublisher
     CONFIRM_TIMEOUT_SECONDS = 5
 
@@ -207,12 +413,13 @@ module EnergySharkSaga
   end
 
   class TaskHandler
-    def initialize(token_store:, callbacks:, wallet_factory:, broker_factory: nil, clock: -> { Time.now.utc },
-                   logger: ->(message) { puts message })
+    def initialize(token_store:, callbacks:, wallet_factory:, broker_factory: nil, token_verifier: nil,
+                   clock: -> { Time.now.utc }, logger: ->(message) { puts message })
       @token_store = token_store
       @callbacks = callbacks
       @wallet_factory = wallet_factory
       @broker_factory = broker_factory
+      @token_verifier = token_verifier
       @clock = clock
       @logger = logger
     end
@@ -255,6 +462,66 @@ module EnergySharkSaga
         task: "aceptar",
         state: state
       )
+    end
+
+    def verify(event)
+      state = event
+      data = saga_data(state)
+      swap_id = required(data, "swapId")
+      seller_city = data["sellerCity"] || state["sellerCity"] || state["cityId"]
+      return log_invalid_verification(state, data, "invalid_input") if seller_city.to_s.empty?
+
+      result = @token_verifier.verify(
+        token: data["swapToken"].to_s,
+        swap_id: swap_id,
+        seller_city: seller_city,
+        offer_id: required(data, "offerId"),
+        quantity: integer(data, "quantity"),
+        amount: number(data, "amount")
+      )
+
+      return log_invalid_verification(state, data, result["reason"] || "invalid_token") unless result["valid"]
+
+      accept_idpk = data["acceptIdpk"] || stable_id("accept:#{required(data, 'bidIdpk')}:#{swap_id}")
+      emit_log("verificar", state, accept_idpk, "verified")
+      { "valid" => true, "acceptIdpk" => accept_idpk }
+    rescue WalletRequestError => error
+      emit_log("verificar", state, correlation_idpk(data, state), "verification_failed", error: error.class.name)
+      raise
+    rescue KeyError, ArgumentError, TypeError => error
+      log_invalid_verification(state, data || {}, "invalid_input")
+    end
+
+    def reconcile(event)
+      state = event
+      data = saga_data(state)
+      swap_id = required(data, "swapId")
+      response = Timeout.timeout(RECONCILE_TOTAL_TIMEOUT_SECONDS) do
+        wallet = Timeout.timeout(RECONCILE_WALLET_FACTORY_TIMEOUT_SECONDS) { @wallet_factory.call }
+        wallet.get(path: "/swaps/#{URI::DEFAULT_PARSER.escape(swap_id)}")
+      end
+      http_status = response.status.to_i
+      raise WalletRequestError.new("WalletPermanent", "Wallet GET returned HTTP 401") if http_status == 401
+
+      body = http_status.between?(200, 299) ? parse_body(response.body) : {}
+      wallet_status = if http_status == 404
+                        "not_found"
+                      else
+                        body["status"] || body["state"] || http_status
+                      end
+      idpk = data["acceptIdpk"] || data["proposalIdpk"] || data["idpk"] || state["idpk"]
+      emit_log("reconciliar", state, idpk, "reconciled", status: http_status)
+      { "status" => wallet_status, "swapId" => swap_id, "httpStatus" => http_status }
+    rescue Timeout::Error => error
+      state ||= event
+      data ||= saga_data(state)
+      emit_log("reconciliar", state, correlation_idpk(data, state), "request_failed", error: error.class.name)
+      raise WalletRequestError.new("WalletTransient", error.class.name)
+    rescue WalletRequestError, KeyError, ArgumentError, TypeError => error
+      state ||= event
+      data ||= saga_data(state)
+      emit_log("reconciliar", state, correlation_idpk(data, state), "request_failed", error: error.class.name)
+      raise
     end
 
     def cancel(event)
@@ -416,6 +683,20 @@ module EnergySharkSaga
       end
     end
 
+    def saga_data(state)
+      nested_data = state["data"]
+      workflow_data(state).merge(nested_data.is_a?(Hash) ? nested_data : {})
+    end
+
+    def correlation_idpk(data, state)
+      data["acceptIdpk"] || data["proposalIdpk"] || data["bidIdpk"] || data["idpk"] || state["idpk"]
+    end
+
+    def log_invalid_verification(state, data, reason)
+      emit_log("verificar", state, correlation_idpk(data, state), "verification_failed", reason: reason)
+      { "valid" => false, "reason" => reason }
+    end
+
     def required(data, key, fallback = nil)
       value = data[key] || fallback
       raise ArgumentError, "#{key} es obligatorio" if value.to_s.empty?
@@ -450,7 +731,7 @@ module EnergySharkSaga
     end
 
     def emit_log(task, state, idpk, outcome, values = {})
-      data = workflow_data(state)
+      data = saga_data(state)
       record = {
         event: "saga.task",
         task: task,
@@ -464,6 +745,14 @@ module EnergySharkSaga
   end
 
   def self.default_handler
+    return @default_handler if @default_handler
+
+    DEFAULT_HANDLER_MUTEX.synchronize do
+      @default_handler ||= build_default_handler
+    end
+  end
+
+  def self.build_default_handler
     require "aws-sdk-dynamodb"
     require "aws-sdk-secretsmanager"
     require "aws-sdk-states"
@@ -480,6 +769,7 @@ module EnergySharkSaga
         table_name: ENV.fetch("TASK_TOKENS_TABLE")
       ),
       callbacks: StepFunctionsCallback.new(client: callback_client),
+      token_verifier: WalletTokenVerifier.new(wallet_url: ENV.fetch("WALLET_URL")),
       wallet_factory: lambda {
         api_key = secret_reader.fetch(ENV.fetch("WALLET_API_KEY_SECRET_ID"))
         begin
@@ -502,6 +792,8 @@ module EnergySharkSaga
       }
     )
   end
+
+  DEFAULT_HANDLER_MUTEX = Mutex.new
 end
 
 def proponer(event:, context:)
@@ -518,5 +810,13 @@ end
 
 def aceptar(event:, context:)
   EnergySharkSaga.default_handler.accept(event)
+end
+
+def verificar(event:, context:)
+  EnergySharkSaga.default_handler.verify(event)
+end
+
+def reconciliar(event:, context:)
+  EnergySharkSaga.default_handler.reconcile(event)
 end
 
