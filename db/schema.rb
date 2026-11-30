@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_26_000002) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_30_000001) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -128,6 +128,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_26_000002) do
     t.jsonb "raw_payload", default: {}, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.jsonb "saga_reservation", default: {}, null: false
     t.index ["accept_idpk"], name: "index_market_bids_on_accept_idpk", unique: true
     t.index ["bid_idpk"], name: "index_market_bids_on_bid_idpk", unique: true
     t.index ["bid_msg_id"], name: "index_market_bids_on_bid_msg_id", unique: true

@@ -140,14 +140,23 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     @bid.update!(status: "proposed", swap_id: "swap-1")
     SwapIntention.find_by!(idpk: @proposal_idpk).update!(swap_id: "swap-1")
 
-    MarketSwapEventService.call(
+    settled_idpk = SecureRandom.uuid
+    event = {
       "type" => "swap-settled",
-      "data" => { "swapId" => "swap-1", "idpk" => SecureRandom.uuid }
-    )
+      "cycleId" => @cycle.cycle_id,
+      "data" => { "swapId" => "swap-1", "idpk" => settled_idpk }
+    }
+    MarketSwapEventService.call(event)
+    MarketSwapEventService.call(event)
 
     assert_equal "settled", @bid.reload.status
     assert_equal 60, @offer.reload.remaining
     assert_equal 0, @offer.reserved_quantity
     assert_equal :settled, SwapIntention.find_by!(idpk: @proposal_idpk).status.to_sym
+    feed_event = FeedEvent.find_by!(event_type: "swap-settled")
+    assert_equal settled_idpk, feed_event.idpk
+    assert_equal "swap-1", feed_event.swap_id
+    assert_equal @cycle.cycle_id, feed_event.cycle_id
+    assert_equal 1, FeedEvent.where(event_type: "swap-settled").count
   end
 end
