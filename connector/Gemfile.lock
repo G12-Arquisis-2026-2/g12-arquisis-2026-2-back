@@ -13,6 +13,9 @@ GEM
       jmespath (~> 1, >= 1.6.1)
       logger
       rexml (~> 3.4, >= 3.4.2)
+    aws-sdk-dynamodb (1.187.0)
+      aws-sdk-core (~> 3, >= 3.270.0)
+      aws-sigv4 (~> 1.5)
     aws-sdk-states (1.125.0)
       aws-sdk-core (~> 3, >= 3.270.0)
       aws-sigv4 (~> 1.5)
@@ -36,6 +39,7 @@ PLATFORMS
   x86_64-linux
 
 DEPENDENCIES
+  aws-sdk-dynamodb (~> 1.0)
   aws-sdk-states (~> 1.0)
   bunny (~> 2.24.0)
   json

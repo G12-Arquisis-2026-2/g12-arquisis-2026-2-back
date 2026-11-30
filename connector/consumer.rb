@@ -7,6 +7,7 @@ require_relative 'lib/central_publisher'
 require_relative 'lib/master_client'
 require_relative 'lib/message_processor'
 require_relative 'lib/outbox_sender'
+require_relative 'lib/saga_callback'
 require_relative 'lib/saga_starter'
 
 # esto para que no los logs no tengar atraso.
@@ -21,6 +22,9 @@ PUBLISHER_ENABLED = ENV.fetch('ENABLE_PUBLISHER', 'false') == 'true'
 OUTBOX_CLAIM_ENABLED = ENV.fetch('OUTBOX_CLAIM_ENABLED', 'false') == 'true'
 # apagado por defecto: con "true" el relay inicia las sagas (StartExecution) de las filas step_functions (ADR8)
 SAGA_START_ENABLED = ENV.fetch('SAGA_START_ENABLED', 'false') == 'true'
+# apagado por defecto: reanuda tareas callback de Step Functions al procesar eventos swap-*
+SAGA_CALLBACKS_ENABLED = ENV.fetch('SAGA_CALLBACKS_ENABLED', 'false') == 'true'
+TASK_TOKENS_TABLE = ENV.fetch('TASK_TOKENS_TABLE', 'energyshark-task-tokens')
 # routing key para responderle a otra ciudad: city.{CODE} (contratos v3.0.2, tabla "Mensajes AMQP")
 PEER_ROUTING_KEY_FORMAT = ENV.fetch('PEER_ROUTING_KEY_FORMAT', 'city.%s')
 
@@ -90,10 +94,10 @@ end
 
 # si la cola del mercado no existe o no tenemos permiso, se sigue solo con la de la ciudad y el supervisor
 # lo reintenta cada 30 s: caerse aca dejaria sin responder tambien a la central
-def subscribe_market(connection, master)
+def subscribe_market(connection, master, saga_callbacks)
   channel = consumer_channel(connection)
   # nil: en la cola del mercado nunca se publica una respuesta
-  processor = MessageProcessor.new(master: master, publisher: nil, queue: :market)
+  processor = MessageProcessor.new(master: master, publisher: nil, queue: :market, saga_callbacks: saga_callbacks)
   subscribe(channel, ENV.fetch('MARKET_QUEUE_NAME', "market.#{ENV.fetch('CITY_ID')}"), processor)
   channel
 rescue Bunny::NotFound, Bunny::AccessRefused => e
@@ -125,7 +129,7 @@ end
 
 # conexion nueva con los consumidores de las dos colas. bunny la recupera sola tras un corte; si se rinde,
 # el supervisor llama de nuevo a esto
-def open_session(master, sender)
+def open_session(master, sender, saga_callbacks)
   connection = connect(ENV.fetch('RABBITMQ_URL'))
   # bunny ya reabrio los canales y volvio a suscribir los consumidores
   connection.after_recovery_completed do
@@ -137,11 +141,13 @@ def open_session(master, sender)
     # city.TK3: central, otras ciudades y wallet. aca si se responde ack/nack
     subscribe_city: lambda { |conn|
       channel = consumer_channel(conn)
-      subscribe(channel, ENV.fetch('QUEUE_NAME'), MessageProcessor.new(master: master, publisher: central_publisher(channel)))
+      subscribe(channel, ENV.fetch('QUEUE_NAME'),
+                MessageProcessor.new(master: master, publisher: central_publisher(channel),
+                                     saga_callbacks: saga_callbacks))
       channel
     },
     # market.TK3: canal y consumidor propios, misma politica de reintentos
-    subscribe_market: ->(conn) { subscribe_market(conn, master) }
+    subscribe_market: ->(conn) { subscribe_market(conn, master, saga_callbacks) }
   )
 rescue StandardError
   # ej: la cola de la ciudad no existe. sin cerrarla quedaria una conexion abierta por cada reintento
@@ -156,6 +162,22 @@ unless ENV.fetch('RABBITMQ_USER') == "city.#{ENV.fetch('CITY_ID')}"
 end
 
 master = MasterClient.new(ENV.fetch('MASTER_URL'))
+
+def saga_callback_handler
+  require 'aws-sdk-dynamodb'
+  require 'aws-sdk-states'
+
+  region = ENV.fetch('AWS_REGION')
+  SagaCallback.new(
+    dynamodb: Aws::DynamoDB::Client.new(region: region, retry_limit: 0),
+    step_functions: Aws::States::Client.new(region: region, retry_limit: 0),
+    table_name: TASK_TOKENS_TABLE,
+    log: lambda { |line| puts line }
+  )
+end
+
+saga_callbacks = SAGA_CALLBACKS_ENABLED ? saga_callback_handler : nil
+log 'SAGA_CALLBACKS_ENABLED apagado: los eventos no reanudan callbacks.' unless SAGA_CALLBACKS_ENABLED
 
 # credenciales: la cadena por omision del SDK, que en la EC2 toma las del rol (IMDSv2). no se pasan llaves
 def saga_client
@@ -177,7 +199,7 @@ sender = OutboxSender.new(master: master, publisher: outbox_publisher,
                           sagas: sagas)
 
 supervisor = BrokerSupervisor.new(
-  open_session: -> { open_session(master, sender) },
+  open_session: -> { open_session(master, sender, saga_callbacks) },
   # tambien en el primer arranque: abre el canal del outbox y republica la oferta vigente
   on_new_session: ->(_session) { sender.connection_replaced! },
   log: method(:log),
