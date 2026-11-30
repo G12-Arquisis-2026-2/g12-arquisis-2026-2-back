@@ -57,11 +57,13 @@ class MarketSwapEventService
     update_intention(:settled)
     return true unless bid
 
+    transitioned = false
     MarketBid.transaction do
       bid.lock!
-      return true if bid.status == "settled"
+      next if bid.status == "settled"
 
       bid.update!(status: "settled")
+      transitioned = true
       if bid.side == "sell"
         offer = MarketOffer.find_by(cycle_id: bid.cycle_id, city_id: bid.seller_city, offer_id: bid.offer_id)
         offer&.with_lock do
@@ -73,7 +75,16 @@ class MarketSwapEventService
         publish_offer_update(bid) if offer
       end
     end
-    MarketCycleJob.perform_later(bid.cycle_id)
+    if transitioned
+      FeedEvent.publish(
+        event_type: "swap-settled",
+        cycle_id: @event["cycleId"] || bid.cycle_id,
+        swap_id: @data["swapId"],
+        idpk: @data["idpk"] || bid.proposal_idpk || bid.bid_idpk,
+        payload: { status: "settled", side: bid.side }
+      )
+      MarketCycleJob.perform_later(bid.cycle_id)
+    end
     true
   end
 

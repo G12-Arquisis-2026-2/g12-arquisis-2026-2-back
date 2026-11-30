@@ -19,7 +19,8 @@
           "ErrorEquals": [
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
-            "Lambda.SdkClientException"
+            "Lambda.SdkClientException",
+            "RailsReservationTransient"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -32,7 +33,7 @@
             "States.ALL"
           ],
           "ResultPath": "$.reservationFailure",
-          "Next": "Falla"
+          "Next": "Compensar"
         }
       ],
       "Next": "EvaluarReserva"
@@ -181,7 +182,8 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "States.Timeout"
+            "States.Timeout",
+            "States.TaskFailed"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -285,7 +287,8 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "States.Timeout"
+            "States.Timeout",
+            "RailsReservationTransient"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -301,7 +304,23 @@
           "Next": "Falla"
         }
       ],
-      "Next": "Cancelado"
+      "Next": "EvaluarCompensacion"
+    },
+    "EvaluarCompensacion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.compensation.result.compensated",
+          "BooleanEquals": true,
+          "Next": "Cancelado"
+        },
+        {
+          "Variable": "$.compensation.result.compensated",
+          "BooleanEquals": false,
+          "Next": "Falla"
+        }
+      ],
+      "Default": "Falla"
     },
     "Liquidado": {
       "Type": "Succeed"

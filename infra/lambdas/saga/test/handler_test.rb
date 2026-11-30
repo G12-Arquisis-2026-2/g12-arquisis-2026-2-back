@@ -88,6 +88,54 @@ class SagaHandlerTest < Minitest::Test
     end
   end
 
+  class ReservationClient
+    attr_reader :calls
+
+    def initialize(reserve_response: nil, compensate_response: nil)
+      @reserve_response = reserve_response
+      @compensate_response = compensate_response
+      @calls = []
+    end
+
+    def reserve(**arguments)
+      @calls << [:reserve, arguments]
+      @reserve_response
+    end
+
+    def compensate(**arguments)
+      @calls << [:compensate, arguments]
+      @compensate_response
+    end
+  end
+
+  class ReservationRawResponse
+    attr_reader :code, :body
+
+    def initialize(code, body = "{}")
+      @code = code.to_s
+      @body = body
+    end
+
+    def each_header
+      return enum_for(:each_header) unless block_given?
+    end
+  end
+
+  class ReservationHttp
+    attr_accessor :use_ssl, :open_timeout, :read_timeout
+
+    def initialize(responses)
+      @responses = responses
+    end
+
+    def request(_request)
+      response = @responses.shift
+      raise response if response.is_a?(Exception)
+
+      response
+    end
+  end
+
   def setup
     @events = []
     @logs = []
@@ -176,6 +224,77 @@ class SagaHandlerTest < Minitest::Test
     assert_equal "proposal-1", record.fetch("idpk")
     assert_equal "waiting_for_event", record.fetch("outcome")
     refute_includes @logs.join, "private-task-token"
+  end
+
+  def test_reserve_calls_internal_rails_and_returns_the_reservation_result
+    client = ReservationClient.new(
+      reserve_response: EnergySharkSaga::Response.new(
+        status: 200,
+        body: '{"reserved":true,"proposalIdpk":"proposal-1"}',
+        headers: {}
+      )
+    )
+    handler = reservation_handler(client)
+
+    result = handler.reserve(
+      "cycleId" => "cycle-1",
+      "data" => { "bidIdpk" => "bid-1", "swapId" => "swap-1" }
+    )
+
+    assert_equal({ "reserved" => true, "proposalIdpk" => "proposal-1" }, result)
+    assert_equal [
+      [:reserve, { bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: "swap-1" }]
+    ], client.calls
+    assert_equal "cycle-1", JSON.parse(@logs.last).fetch("cycleId")
+    assert_equal "proposal-1", JSON.parse(@logs.last).fetch("idpk")
+  end
+
+  def test_reserve_is_disabled_by_default
+    handler = reservation_handler(ReservationClient.new, enabled: false)
+
+    assert_raises(EnergySharkSaga::SagaReservationDisabled) do
+      handler.reserve("cycleId" => "cycle-1", "data" => { "bidIdpk" => "bid-1" })
+    end
+  end
+
+  def test_reservation_client_retries_a_transient_http_error_once
+    http = ReservationHttp.new([
+      ReservationRawResponse.new(503),
+      ReservationRawResponse.new(200, '{"reserved":true}')
+    ])
+    sleeps = []
+    client = EnergySharkSaga::RailsReservationClient.new(
+      base_url: "http://rails.internal:8080",
+      secret: "shared-secret",
+      http_factory: ->(_uri) { http },
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    response = client.reserve(bid_idpk: "bid-1", cycle_id: "cycle-1")
+
+    assert_equal 200, response.status
+    assert_equal [1], sleeps
+  end
+
+  def test_reservation_client_raises_a_named_transient_error_after_bounded_retries
+    http = ReservationHttp.new([
+      ReservationRawResponse.new(503),
+      ReservationRawResponse.new(503)
+    ])
+    sleeps = []
+    client = EnergySharkSaga::RailsReservationClient.new(
+      base_url: "http://rails.internal:8080",
+      secret: "shared-secret",
+      http_factory: ->(_uri) { http },
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    error = assert_raises(EnergySharkSaga::WalletRequestError) do
+      client.reserve(bid_idpk: "bid-1", cycle_id: "cycle-1")
+    end
+
+    assert_equal "RailsReservationTransient", error.error_name
+    assert_equal [1], sleeps
   end
 
   def test_idempotency_mismatch_is_failed_without_being_retried
@@ -893,6 +1012,19 @@ class SagaHandlerTest < Minitest::Test
       logger: ->(message) { @logs << message }
     )
   end
+
+  def reservation_handler(client, enabled: true)
+    EnergySharkSaga::TaskHandler.new(
+      token_store: @tokens,
+      callbacks: @callbacks,
+      wallet_factory: -> { @wallet },
+      broker_factory: -> { @broker },
+      token_verifier: @token_verifier,
+      reservation_enabled: enabled,
+      reservation_client_factory: -> { client },
+      logger: ->(message) { @logs << message }
+    )
+  end
 end
 
 class SagaDefinitionTest < Minitest::Test
@@ -931,6 +1063,19 @@ class SagaDefinitionTest < Minitest::Test
     notify_retry = seller.dig("States", "AvisarYEsperarCierre", "Retry", 0, "ErrorEquals")
     assert_includes notify_retry, "Lambda.TooManyRequestsException"
     refute_includes notify_retry, "States.TaskFailed"
+  end
+
+  def test_seller_reservation_rejection_is_a_business_result_and_technical_failures_compensate
+    seller = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/seller.asl.json")))
+    states = seller.fetch("States")
+
+    assert_equal "Rechazado", states.fetch("EvaluarReserva").fetch("Default")
+    assert_equal "Compensar", states.fetch("Reservar").fetch("Catch").first.fetch("Next")
+    assert_equal "EvaluarCompensacion", states.fetch("Compensar").fetch("Next")
+    assert_equal "Cancelado", states.fetch("EvaluarCompensacion").fetch("Choices").first.fetch("Next")
+    assert_equal "Falla", states.fetch("EvaluarCompensacion").fetch("Default")
+    assert_includes states.fetch("Reservar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
+    assert_includes states.fetch("Compensar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
   end
 
   def test_every_callback_task_has_a_timeout_retry_and_catch

@@ -53,3 +53,12 @@
 * **Primera acción de mitigación:**
   1. Si el atraso se debe a un microcorte del broker o throttling de AWS, confirmar que el worker de outbox esté activo y reintentando en batch con backoff.
   2. Si el worker se detuvo, reiniciar el servicio correspondiente (`docker compose restart master1 master2` o worker) para drenar la cola pendiente respetando la clave de idempotencia `idpk`.
+
+---
+
+## 6. Endpoint privado de reserva de saga
+* **Estado inicial:** `SAGA_RESERVATION_ENABLED` y `SAGA_START_ENABLED` deben permanecer en `false` hasta configurar y probar el acceso privado. Habilitar solo el inicio de saga sin la reserva deja la ejecución en fallo.
+* **Configuración requerida:** guardar el valor compartido únicamente en Secrets Manager; configurar `SAGA_RESERVATION_SECRET_ID` y `AWS_REGION` en Rails, y `rails_internal_url`, subnets privadas y Security Groups en Terraform. No agregar el valor del secreto a variables versionadas, `.env` ni imágenes.
+* **Red:** `RAILS_INTERNAL_URL` debe apuntar a Rails por la red privada en TCP/8080. El listener público de Nginx devuelve 404 para `/internal/saga/reservations/`; el Security Group de EC2 debe permitir 8080 solo desde los Security Groups de las Lambdas de reserva y compensación. Las subnets Lambda necesitan salida a Secrets Manager, mediante NAT o VPC endpoint.
+* **Activación:** primero provisionar el secreto y conectividad, habilitar `SAGA_RESERVATION_ENABLED` en Rails y Terraform, validar reserva/compensación idempotentes en un entorno controlado y recién entonces habilitar `SAGA_START_ENABLED`.
+* **Si falla una operación:** buscar los logs estructurados `saga_reservation_created`, `saga_reservation_adopted`, `saga_compensated` o `saga_compensation_failed` por `cycleId`, `swapId` e `idpk`. No editar `reserved_quantity` ni liberar manualmente una reserva sin verificar el estado del bid, la intención del swap y la ejecución de Step Functions; un reintento debe usar el mismo `bidIdpk`.

@@ -24,6 +24,8 @@ services:
       RAILS_ENV: production
       SOLID_QUEUE_IN_PUMA: "true"
       AWS_REGION: us-east-2
+      SAGA_RESERVATION_ENABLED: ${SAGA_RESERVATION_ENABLED:-false}
+      SAGA_RESERVATION_SECRET_ID: ${SAGA_RESERVATION_SECRET_ID:-}
     ports:
       - "127.0.0.1:3000:80"
     depends_on:
