@@ -6,7 +6,6 @@ variable "wallet_url" {
 variable "city_id" {
   description = "Código de la ciudad que publica los mensajes de la saga."
   type        = string
-  default     = "TK3"
 }
 
 variable "rabbitmq_exchange" {

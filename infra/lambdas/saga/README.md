@@ -22,8 +22,10 @@ La respuesta 202 deja el callback pendiente; 200 completa el token con el JSON d
 - `WALLET_URL`: URL base de la wallet, terminada en `/v1`.
 - `WALLET_API_KEY_SECRET_ID`: ARN del secreto con la API key (texto plano o JSON con `api_key`).
 - `BROKER_SECRET_ID`: ARN de un secreto JSON con `url` y `exchange` para RabbitMQ.
+- `RABBITMQ_EXCHANGE`: exchange AMQP explícito; por defecto usa `exchange` del secreto si no se configura.
 - `TASK_TOKENS_TABLE`: nombre de la tabla DynamoDB.
 - `TASK_TOKEN_TTL_SECONDS`: retención mínima de los registros de espera; los timeouts de Step Functions siguen siendo el límite efectivo.
 - `CITY_ID`: ciudad que publica `bid-accepted`.
+- `CITY_ID`: obligatorio; código de la ciudad usado por la publicación desde la Lambda. No tiene fallback en Terraform.
 
 Los inputs deben incluir los identificadores y datos que el flujo necesita. La tarea de reservar devuelve `proposalIdpk` y los datos del bid; verificar devuelve `acceptIdpk`. Las claves se guardan antes de las escrituras a la wallet y los task tokens nunca se escriben en logs.

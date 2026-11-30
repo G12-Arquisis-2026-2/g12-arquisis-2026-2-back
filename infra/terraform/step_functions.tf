@@ -8,6 +8,23 @@ resource "aws_cloudwatch_log_group" "buyer_saga" {
   retention_in_days = 14
 }
 
+locals {
+  saga_function_names = toset([
+    for name, _handler in local.saga_lambda_handlers : "${local.prefix}-${name}"
+  ])
+  asl_function_names = toset([
+    "energyshark-reservar",
+    "energyshark-proponer",
+    "energyshark-avisar",
+    "energyshark-cancelar",
+    "energyshark-compensar",
+    "energyshark-reconciliar",
+    "energyshark-verificar",
+    "energyshark-revisar-plazo",
+    "energyshark-aceptar",
+  ])
+}
+
 resource "aws_sfn_state_machine" "seller_saga" {
   name       = "${local.prefix}-saga-vendedor"
   role_arn   = aws_iam_role.saga_sfn.arn
@@ -18,6 +35,13 @@ resource "aws_sfn_state_machine" "seller_saga" {
     log_destination        = "${aws_cloudwatch_log_group.seller_saga.arn}:*"
     include_execution_data = false
     level                  = "ERROR"
+  }
+
+  lifecycle {
+    precondition {
+      condition     = length(setsubtract(local.asl_function_names, local.saga_function_names)) == 0
+      error_message = "Todas las Lambdas invocadas por las sagas deben existir en saga_lambda_handlers."
+    }
   }
 }
 
@@ -31,6 +55,13 @@ resource "aws_sfn_state_machine" "buyer_saga" {
     log_destination        = "${aws_cloudwatch_log_group.buyer_saga.arn}:*"
     include_execution_data = false
     level                  = "ERROR"
+  }
+
+  lifecycle {
+    precondition {
+      condition     = length(setsubtract(local.asl_function_names, local.saga_function_names)) == 0
+      error_message = "Todas las Lambdas invocadas por las sagas deben existir en saga_lambda_handlers."
+    }
   }
 }
 

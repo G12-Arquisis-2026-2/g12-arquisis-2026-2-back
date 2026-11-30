@@ -40,8 +40,28 @@ class AcceptMarketBidJob < ApplicationJob
         expires_at: bid.expires_at,
         status: :pending
       )
+      if ENV["SAGA_START_ENABLED"] == "true"
+        saga_name = message["idpk"].presence || message["msgId"].presence || accept_idpk
+        RabbitMQPublisher.start_saga(
+          role: :buyer,
+          name: saga_name,
+          input: {
+            swapId: bid.swap_id,
+            expiresAt: bid.expires_at.iso8601,
+            acceptIdpk: accept_idpk,
+            bidIdpk: bid.bid_idpk,
+            bidMsgId: bid.bid_msg_id,
+            sellerCity: bid.seller_city,
+            offerId: bid.offer_id,
+            quantity: bid.quantity,
+            amount: bid.amount,
+            swapToken: message.dig("data", "swapToken")
+          }
+        )
+      end
     end
     MarketFeed.bid_accepted(bid)
+    return if ENV["SAGA_START_ENABLED"] == "true"
 
     result = WalletClient.new.accept_swap(swap_id: bid.swap_id, idempotency_key: accept_idpk)
     return if result.success? || result.retry_required?

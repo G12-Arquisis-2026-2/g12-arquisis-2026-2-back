@@ -1,4 +1,4 @@
-# ADR9: Orquestación de swaps con Step Functions
+# ADR7: Orquestación de swaps con Step Functions
 
 ## Contexto
 

@@ -302,6 +302,40 @@ class SagaHandlerTest < Minitest::Test
     assert_equal true, result.fetch("valid")
   end
 
+  def test_revisar_plazo_returns_eligible_when_wallet_latency_fits_before_both_deadlines
+    previous = ENV["WALLET_LATENCY_SECONDS"]
+    ENV["WALLET_LATENCY_SECONDS"] = "5"
+    result = @handler.revisar_plazo(
+      "cycleId" => "cycle-1",
+      "swapId" => "swap-1",
+      "expiresAt" => "2026-11-29T19:00:30Z",
+      "closesAt" => "2026-11-29T19:01:00Z",
+      "bidIdpk" => "bid-1"
+    )
+
+    assert_equal({ "eligible" => true }, result)
+    record = JSON.parse(@logs.last)
+    assert_equal "revisar-plazo", record.fetch("task")
+    assert_equal "cycle-1", record.fetch("cycleId")
+    assert_equal "swap-1", record.fetch("swapId")
+  ensure
+    previous ? ENV["WALLET_LATENCY_SECONDS"] = previous : ENV.delete("WALLET_LATENCY_SECONDS")
+  end
+
+  def test_revisar_plazo_returns_ineligible_when_a_deadline_is_too_close
+    previous = ENV["WALLET_LATENCY_SECONDS"]
+    ENV["WALLET_LATENCY_SECONDS"] = "5"
+    result = @handler.revisar_plazo(
+      "cycleId" => "cycle-1",
+      "swapId" => "swap-1",
+      "expiresAt" => "2026-11-29T19:00:04Z"
+    )
+
+    assert_equal({ "eligible" => false }, result)
+  ensure
+    previous ? ENV["WALLET_LATENCY_SECONDS"] = previous : ENV.delete("WALLET_LATENCY_SECONDS")
+  end
+
   def test_reconcile_gets_swap_and_returns_wallet_status_for_saga
     @wallet = Wallet.new(
       EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
@@ -863,6 +897,41 @@ end
 
 class SagaDefinitionTest < Minitest::Test
   DEFINITIONS = %w[buyer seller].freeze
+
+  def test_choice_states_use_only_safe_root_event_types
+    seller = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/seller.asl.json")))
+    buyer = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/buyer.asl.json")))
+
+    assert_equal [
+      ["$.proposalEvent.type", "swap-proposed", "AvisarYEsperarCierre"]
+    ], seller.dig("States", "EvaluarPropuesta", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    assert_equal [
+      ["$.closureEvent.type", "swap-settled", "Reconciliar"],
+      ["$.closureEvent.type", "swap-cancelled", "Compensar"],
+      ["$.closureEvent.type", "swap-expired", "Compensar"],
+      ["$.closureEvent.type", "swap-rejected", "Compensar"]
+    ], seller.dig("States", "EvaluarCierre", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    assert_equal [
+      ["$.acceptEvent.type", "swap-settled", "Reconciliar"],
+      ["$.acceptEvent.type", "swap-rejected", "Rechazado"]
+    ], buyer.dig("States", "EvaluarAceptacion", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+  end
+
+  def test_lambda_result_choices_and_callback_retries_follow_contracts
+    seller = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/seller.asl.json")))
+    buyer = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/buyer.asl.json")))
+
+    assert_equal "EvaluarReserva", seller.dig("States", "Reservar", "Next")
+    assert_equal "$.reservation.result.reserved", seller.dig("States", "EvaluarReserva", "Choices", 0, "Variable")
+    assert_equal "$.reconciliation.result.status", seller.dig("States", "EvaluarReconciliacion", "Choices", 0, "Variable")
+    assert_equal "$.verification.result.valid", buyer.dig("States", "TokenValido", "Choices", 0, "Variable")
+    assert_equal "$.timeWindow.result.eligible", buyer.dig("States", "DentroDelPlazo", "Choices", 0, "Variable")
+    assert_equal "$.reconciliation.result.status", buyer.dig("States", "EvaluarReconciliacion", "Choices", 0, "Variable")
+
+    notify_retry = seller.dig("States", "AvisarYEsperarCierre", "Retry", 0, "ErrorEquals")
+    assert_includes notify_retry, "Lambda.TooManyRequestsException"
+    refute_includes notify_retry, "States.TaskFailed"
+  end
 
   def test_every_callback_task_has_a_timeout_retry_and_catch
     DEFINITIONS.each do |name|
