@@ -79,8 +79,7 @@ resource "aws_iam_role_policy_attachment" "saga_lambda_vpc" {
 }
 
 resource "aws_vpc_security_group_ingress_rule" "saga_reservation" {
-  for_each = var.saga_reservation_enabled && trimspace(var.rails_security_group_id) != "" ?
-    toset(var.saga_reservation_security_group_ids) : toset([])
+  for_each = (var.saga_reservation_enabled && trimspace(var.rails_security_group_id) != "" ? toset(var.saga_reservation_security_group_ids) : toset([]))
 
   security_group_id            = var.rails_security_group_id
   referenced_security_group_id = each.value
