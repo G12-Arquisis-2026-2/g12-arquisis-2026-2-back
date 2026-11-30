@@ -35,11 +35,11 @@ class StepFunctionsChoiceTest < Minitest::Test
       name: 'EvaluarAceptacion',
       result_path: 'acceptEvent',
       expected: {
-        'swap-proposed' => 'Falla',
+        'swap-proposed' => 'Reconciliar',
         'swap-rejected' => 'Rechazado',
         'swap-settled' => 'Reconciliar',
-        'swap-cancelled' => 'Falla',
-        'swap-expired' => 'Falla'
+        'swap-cancelled' => 'Reconciliar',
+        'swap-expired' => 'Reconciliar'
       }
     }
   ].freeze
@@ -64,6 +64,15 @@ class StepFunctionsChoiceTest < Minitest::Test
     puts "event | Choice | result"
     results.each { |event_type, choice_name, result| puts "#{event_type} | #{choice_name} | #{result}" }
     assert_empty mismatches, mismatches.join("\n")
+  end
+
+  # una respuesta 200 sincrona de la wallet completa la tarea con su body, que no trae type:
+  # el comprador le pregunta el estado real a la wallet en vez de fallar
+  def test_buyer_sync_wallet_body_without_type_goes_to_reconcile
+    state = load_asl('buyer.asl.json').fetch('States').fetch('EvaluarAceptacion')
+    envelope = { 'acceptEvent' => { 'swapId' => 'swap-1', 'status' => 'settled' } }
+
+    assert_equal 'Reconciliar', evaluate_choice(state, envelope)
   end
 
   private

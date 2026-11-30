@@ -48,7 +48,7 @@ class SellMarketBidJob < ApplicationJob
     end
 
     return if rejection
-    return if ENV["SAGA_START_ENABLED"] == "true"
+    return if SagaFlags.seller?
 
     result = WalletClient.new.propose_swap(
       give: { asset: "KWH", amount: bid.quantity },
@@ -102,7 +102,7 @@ class SellMarketBidJob < ApplicationJob
       expires_at: expires_at,
       status: :pending
     )
-    if ENV["SAGA_START_ENABLED"] == "true"
+    if SagaFlags.seller?
       RabbitMQPublisher.start_saga(
         role: :seller,
         name: bid.bid_idpk,

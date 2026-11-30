@@ -148,7 +148,7 @@ class MarketSwapEventService
 
   def publish_bid_accepted(bid, token, expires_at)
     MarketFeed.bid_accepted(bid)
-    return if ENV["SAGA_START_ENABLED"] == "true"
+    return if SagaFlags.seller?
 
     RabbitMQPublisher.publish(
       {

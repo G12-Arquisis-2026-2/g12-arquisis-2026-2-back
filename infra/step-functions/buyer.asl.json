@@ -147,7 +147,15 @@
     },
     "EvaluarAceptacion": {
       "Type": "Choice",
+      "Comment": "Una respuesta 200 síncrona de la wallet trae su body sin type: se reconcilia contra la wallet.",
       "Choices": [
+        {
+          "Not": {
+            "Variable": "$.acceptEvent.type",
+            "IsPresent": true
+          },
+          "Next": "Reconciliar"
+        },
         {
           "Variable": "$.acceptEvent.type",
           "StringEquals": "swap-settled",
@@ -159,7 +167,7 @@
           "Next": "Rechazado"
         }
       ],
-      "Default": "Falla"
+      "Default": "Reconciliar"
     },
     "Reconciliar": {
       "Type": "Task",
