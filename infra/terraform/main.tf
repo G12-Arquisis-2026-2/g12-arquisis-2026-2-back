@@ -75,6 +75,11 @@ resource "aws_secretsmanager_secret" "broker" {
   description = "Credenciales del broker del curso para publicar desde las Lambdas (JSON)"
 }
 
+resource "aws_secretsmanager_secret" "saga_reservation" {
+  name        = "${local.prefix}/saga-reservation-auth"
+  description = "Secreto compartido entre Lambdas de saga y el endpoint interno Rails"
+}
+
 # ---------------------------------------------------------------------------
 # Rol de las Lambdas de la saga
 # ---------------------------------------------------------------------------
@@ -106,6 +111,7 @@ data "aws_iam_policy_document" "saga_lambda" {
     resources = [
       aws_secretsmanager_secret.wallet_api_key.arn,
       aws_secretsmanager_secret.broker.arn,
+      aws_secretsmanager_secret.saga_reservation.arn,
     ]
   }
 
@@ -198,6 +204,12 @@ data "aws_iam_policy_document" "ec2_saga" {
     resources = [local.state_machines_arn]
   }
 
+  statement {
+    sid       = "LeerSecretoReservasSaga"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.saga_reservation.arn]
+  }
+
   # Estas acciones trabajan con el task token y no aceptan ARN específicos.
   statement {
     sid = "ReanudarSagas"
@@ -272,6 +284,10 @@ output "wallet_api_key_secret_arn" {
 
 output "broker_secret_arn" {
   value = aws_secretsmanager_secret.broker.arn
+}
+
+output "saga_reservation_secret_arn" {
+  value = aws_secretsmanager_secret.saga_reservation.arn
 }
 
 

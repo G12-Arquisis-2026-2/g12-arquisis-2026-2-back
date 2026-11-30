@@ -37,6 +37,7 @@ gem "rack-cors"
 
 # Validation and decoding of ES256 JWTs issued by the Central Wallet
 gem "jwt", "~> 2.10"
+gem "aws-sdk-secretsmanager", "~> 1.0"
 
 # New Relic APM; se configura solo con variables de entorno (NEW_RELIC_LICENSE_KEY, NEW_RELIC_APP_NAME, NEW_RELIC_LOG)
 gem "newrelic_rpm"

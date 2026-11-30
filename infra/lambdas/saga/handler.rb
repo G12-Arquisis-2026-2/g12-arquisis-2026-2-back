@@ -47,6 +47,70 @@ module EnergySharkSaga
     end
   end
 
+  class SagaReservationDisabled < StandardError; end
+
+  class RailsReservationClient
+    REQUEST_TIMEOUT_SECONDS = 10
+    OPEN_TIMEOUT_SECONDS = 3
+    READ_TIMEOUT_SECONDS = 7
+    MAX_RETRIES = 1
+    RETRY_DELAY_SECONDS = 1
+
+    def initialize(base_url:, secret:, http_factory: nil, sleeper: ->(seconds) { sleep(seconds) })
+      @base_url = base_url.to_s.chomp("/")
+      @secret = secret.to_s
+      @http_factory = http_factory || ->(uri) { Net::HTTP.new(uri.host, uri.port) }
+      @sleeper = sleeper
+      raise ArgumentError, "RAILS_INTERNAL_URL es obligatorio" if @base_url.empty?
+      raise ArgumentError, "Secreto interno de saga vacío" if @secret.empty?
+    end
+
+    def reserve(bid_idpk:, cycle_id:, swap_id: nil)
+      post("/internal/saga/reservations/reserve", bid_idpk, cycle_id, swap_id)
+    end
+
+    def compensate(bid_idpk:, cycle_id:, swap_id: nil)
+      post("/internal/saga/reservations/compensate", bid_idpk, cycle_id, swap_id)
+    end
+
+    private
+
+    def post(path, bid_idpk, cycle_id, swap_id)
+      uri = URI.join("#{@base_url}/", path.delete_prefix("/"))
+      request = Net::HTTP::Post.new(uri)
+      request["X-Saga-Internal-Secret"] = @secret
+      request["Content-Type"] = "application/json"
+      request.body = JSON.generate(
+        "bidIdpk" => bid_idpk,
+        "cycleId" => cycle_id,
+        "swapId" => swap_id
+      )
+
+      http = @http_factory.call(uri)
+      http.use_ssl = uri.scheme == "https"
+      http.open_timeout = OPEN_TIMEOUT_SECONDS
+      http.read_timeout = READ_TIMEOUT_SECONDS
+      attempts = 0
+      loop do
+        begin
+          raw = Timeout.timeout(REQUEST_TIMEOUT_SECONDS) { http.request(request) }
+        rescue *WalletGateway::NETWORK_ERRORS => error
+          raise WalletRequestError.new("RailsReservationTransient", error.class.name) if attempts >= MAX_RETRIES
+
+          attempts += 1
+          @sleeper.call(RETRY_DELAY_SECONDS)
+          next
+        end
+
+        response = Response.new(status: raw.code.to_i, body: raw.body.to_s, headers: raw.each_header.to_h)
+        return response unless response.status >= 500 && attempts < MAX_RETRIES
+
+        attempts += 1
+        @sleeper.call(RETRY_DELAY_SECONDS)
+      end
+    end
+  end
+
   class WalletGateway
     NETWORK_ERRORS = [
       Net::OpenTimeout,
@@ -414,14 +478,84 @@ module EnergySharkSaga
 
   class TaskHandler
     def initialize(token_store:, callbacks:, wallet_factory:, broker_factory: nil, token_verifier: nil,
+                   reservation_client_factory: nil, reservation_enabled: false,
                    clock: -> { Time.now.utc }, logger: ->(message) { puts message })
       @token_store = token_store
       @callbacks = callbacks
       @wallet_factory = wallet_factory
       @broker_factory = broker_factory
       @token_verifier = token_verifier
+      @reservation_client_factory = reservation_client_factory
+      @reservation_enabled = reservation_enabled
       @clock = clock
       @logger = logger
+    end
+
+    def reserve(event)
+      state = event
+      data = saga_data(state)
+      unless @reservation_enabled
+        emit_log("reservar", state, correlation_idpk(data, state), "disabled")
+        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
+      end
+
+      response = @reservation_client_factory.call.reserve(
+        bid_idpk: required(data, "bidIdpk"),
+        cycle_id: required(data, "cycleId", state["cycleId"]),
+        swap_id: data["swapId"] || state["swapId"]
+      )
+      body = parse_body(response.body)
+      if response.status.to_i.between?(400, 499) && body["reserved"] == false
+        emit_log("reservar", state, correlation_idpk(data, state), "reservation_rejected", reason: body["reason"],
+                                                                                          status: response.status)
+        return body
+      end
+      unless response.status.to_i.between?(200, 299) && body["reserved"] == true
+        raise WalletRequestError.new("RailsReservationFailed", "Reserva interna respondió HTTP #{response.status}")
+      end
+
+      emit_log("reservar", state, body["proposalIdpk"] || correlation_idpk(data, state), "reserved")
+      body
+    rescue SagaReservationDisabled
+      raise
+    rescue WalletRequestError => error
+      emit_log("reservar", state, correlation_idpk(data || {}, state), "request_failed", error: error.error_name)
+      raise
+    rescue ArgumentError, KeyError, TypeError => error
+      emit_log("reservar", state, correlation_idpk(data || {}, state), "request_failed", error: error.class.name)
+      raise
+    end
+
+    def compensate(event)
+      state = event
+      data = saga_data(state)
+      unless @reservation_enabled
+        emit_log("compensar", state, correlation_idpk(data, state), "disabled")
+        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
+      end
+
+      response = @reservation_client_factory.call.compensate(
+        bid_idpk: required(data, "bidIdpk"),
+        cycle_id: required(data, "cycleId", state["cycleId"]),
+        swap_id: data["swapId"] || state["swapId"]
+      )
+      body = parse_body(response.body)
+      unless response.status.to_i.between?(200, 299) && [true, false].include?(body["compensated"]) &&
+             body["remaining"].is_a?(Numeric)
+        raise WalletRequestError.new("RailsReservationFailed", "Compensación interna respondió HTTP #{response.status}")
+      end
+
+      emit_log("compensar", state, correlation_idpk(data, state), "compensated",
+               released: body["released"], remaining: body["remaining"])
+      body
+    rescue WalletRequestError => error
+      emit_log("compensar", state, correlation_idpk(data || {}, state), "request_failed", error: error.error_name)
+      raise
+    rescue SagaReservationDisabled
+      raise
+    rescue ArgumentError, KeyError, TypeError => error
+      emit_log("compensar", state, correlation_idpk(data || {}, state), "request_failed", error: error.class.name)
+      raise
     end
 
     def propose(event)
@@ -758,7 +892,12 @@ module EnergySharkSaga
     require "aws-sdk-states"
 
     region = ENV.fetch("AWS_REGION")
-    secret_client = Aws::SecretsManager::Client.new(region: region)
+    secret_client = Aws::SecretsManager::Client.new(
+      region: region,
+      http_open_timeout: 2,
+      http_read_timeout: 3,
+      retry_limit: 0
+    )
     secret_reader = SecretReader.new(client: secret_client)
     token_client = Aws::DynamoDB::Client.new(region: region)
     callback_client = Aws::States::Client.new(region: region)
@@ -770,6 +909,13 @@ module EnergySharkSaga
       ),
       callbacks: StepFunctionsCallback.new(client: callback_client),
       token_verifier: WalletTokenVerifier.new(wallet_url: ENV.fetch("WALLET_URL")),
+      reservation_enabled: ENV.fetch("SAGA_RESERVATION_ENABLED", "false") == "true",
+      reservation_client_factory: lambda {
+        RailsReservationClient.new(
+          base_url: ENV.fetch("RAILS_INTERNAL_URL"),
+          secret: secret_reader.fetch(ENV.fetch("SAGA_RESERVATION_SECRET_ID"))
+        )
+      },
       wallet_factory: lambda {
         api_key = secret_reader.fetch(ENV.fetch("WALLET_API_KEY_SECRET_ID"))
         begin
@@ -806,6 +952,14 @@ end
 
 def cancelar(event:, context:)
   EnergySharkSaga.default_handler.cancel(event)
+end
+
+def reservar(event:, context:)
+  EnergySharkSaga.default_handler.reserve(event)
+end
+
+def compensar(event:, context:)
+  EnergySharkSaga.default_handler.compensate(event)
 end
 
 def aceptar(event:, context:)

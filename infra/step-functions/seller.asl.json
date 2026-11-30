@@ -13,7 +13,7 @@
         "result.$": "$.Payload"
       },
       "ResultPath": "$.reservation",
-      "TimeoutSeconds": 30,
+      "TimeoutSeconds": 45,
       "Retry": [
         {
           "ErrorEquals": [
@@ -32,10 +32,26 @@
             "States.ALL"
           ],
           "ResultPath": "$.reservationFailure",
+          "Next": "Compensar"
+        }
+      ],
+      "Next": "EvaluarReserva"
+    },
+    "EvaluarReserva": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reservation.result.reserved",
+          "BooleanEquals": true,
+          "Next": "Proponer"
+        },
+        {
+          "Variable": "$.reservation.result.reserved",
+          "BooleanEquals": false,
           "Next": "Falla"
         }
       ],
-      "Next": "Proponer"
+      "Default": "Compensar"
     },
     "Proponer": {
       "Type": "Task",
@@ -249,14 +265,15 @@
         "result.$": "$.Payload"
       },
       "ResultPath": "$.compensation",
-      "TimeoutSeconds": 30,
+      "TimeoutSeconds": 45,
       "Retry": [
         {
           "ErrorEquals": [
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "States.Timeout"
+            "States.Timeout",
+            "States.TaskFailed"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -272,7 +289,23 @@
           "Next": "Falla"
         }
       ],
-      "Next": "Cancelado"
+      "Next": "EvaluarCompensacion"
+    },
+    "EvaluarCompensacion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.compensation.result.compensated",
+          "BooleanEquals": true,
+          "Next": "Cancelado"
+        },
+        {
+          "Variable": "$.compensation.result.compensated",
+          "BooleanEquals": false,
+          "Next": "Falla"
+        }
+      ],
+      "Default": "Falla"
     },
     "Liquidado": {
       "Type": "Succeed"

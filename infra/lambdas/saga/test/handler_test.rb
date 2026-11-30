@@ -74,6 +74,45 @@ class SagaHandlerTest < Minitest::Test
     end
   end
 
+  class ReservationClient
+    attr_reader :reserve_calls, :compensate_calls
+
+    def initialize(reserve_response: nil, compensate_response: nil)
+      @reserve_response = reserve_response || EnergySharkSaga::Response.new(
+        status: 200,
+        body: JSON.generate(
+          "reserved" => true,
+          "bidIdpk" => "bid-1",
+          "proposalIdpk" => "proposal-1",
+          "cycleId" => "cycle-1",
+          "offerId" => "offer-1",
+          "quantity" => 40,
+          "pricePerEnergy" => 20.0,
+          "amount" => 800.0,
+          "expiresAt" => "2026-11-30T14:00:00Z"
+        ),
+        headers: {}
+      )
+      @compensate_response = compensate_response || EnergySharkSaga::Response.new(
+        status: 200,
+        body: JSON.generate("compensated" => true, "released" => true, "remaining" => 100),
+        headers: {}
+      )
+      @reserve_calls = []
+      @compensate_calls = []
+    end
+
+    def reserve(**arguments)
+      @reserve_calls << arguments
+      @reserve_response
+    end
+
+    def compensate(**arguments)
+      @compensate_calls << arguments
+      @compensate_response
+    end
+  end
+
   class Broker
     attr_reader :calls
 
@@ -96,7 +135,171 @@ class SagaHandlerTest < Minitest::Test
     @wallet = Wallet.new(EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}), @events)
     @broker = Broker.new(@events)
     @token_verifier = TokenVerifier.new
+    @reservation_client = ReservationClient.new
     @handler = handler
+  end
+
+  def test_reserve_calls_internal_rails_endpoint_and_returns_parameters_for_propose
+    @handler = handler
+
+    result = @handler.reserve(
+      "cycleId" => "cycle-1",
+      "bidIdpk" => "bid-1",
+      "idpk" => "bid-1",
+      "data" => {}
+    )
+
+    assert_equal [{ bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: nil }],
+                 @reservation_client.reserve_calls
+    assert_equal true, result.fetch("reserved")
+    assert_equal "proposal-1", result.fetch("proposalIdpk")
+    assert_equal 40, result.fetch("quantity")
+    assert_equal "cycle-1", JSON.parse(@logs.last).fetch("cycleId")
+    assert_equal "proposal-1", JSON.parse(@logs.last).fetch("idpk")
+  end
+
+  def test_reserve_returns_a_terminal_rejection_when_rails_cannot_reserve
+    @reservation_client = ReservationClient.new(
+      reserve_response: EnergySharkSaga::Response.new(
+        status: 409,
+        body: JSON.generate(
+          "reserved" => false,
+          "reason" => "QUANTITY_UNAVAILABLE",
+          "code" => 409
+        ),
+        headers: {}
+      )
+    )
+    @handler = handler
+
+    result = @handler.reserve("cycleId" => "cycle-1", "bidIdpk" => "bid-1")
+
+    assert_equal(
+      { "reserved" => false, "reason" => "QUANTITY_UNAVAILABLE", "code" => 409 },
+      result
+    )
+    assert_equal "reservation_rejected", JSON.parse(@logs.last).fetch("outcome")
+  end
+
+  def test_seller_asl_sends_business_rejection_to_failure_and_technical_failures_to_compensation
+    asl_path = File.expand_path("../../../step-functions/seller.asl.json", __dir__)
+    states = JSON.parse(File.read(asl_path)).fetch("States")
+
+    reserve = states.fetch("Reservar")
+    assert_equal 45, reserve.fetch("TimeoutSeconds")
+    assert_equal "EvaluarReserva", reserve.fetch("Next")
+    assert_equal "Compensar", reserve.fetch("Catch").first.fetch("Next")
+    reservation_choice = states.fetch("EvaluarReserva")
+    assert_equal(
+      [["$.reservation.result.reserved", true, "Proponer"],
+       ["$.reservation.result.reserved", false, "Falla"]],
+      reservation_choice.fetch("Choices").map do |choice|
+        [choice.fetch("Variable"), choice.fetch("BooleanEquals"), choice.fetch("Next")]
+      end
+    )
+
+    compensation = states.fetch("Compensar")
+    assert_equal 45, compensation.fetch("TimeoutSeconds")
+    assert_includes compensation.fetch("Retry").first.fetch("ErrorEquals"), "States.TaskFailed"
+    assert_equal "EvaluarCompensacion", compensation.fetch("Next")
+    assert_equal(
+      [["$.compensation.result.compensated", true, "Cancelado"],
+       ["$.compensation.result.compensated", false, "Falla"]],
+      states.fetch("EvaluarCompensacion").fetch("Choices").map do |choice|
+        [choice.fetch("Variable"), choice.fetch("BooleanEquals"), choice.fetch("Next")]
+      end
+    )
+  end
+
+  def test_compensate_returns_remaining_from_rails_and_logs_identifiers
+    @handler = handler
+
+    result = @handler.compensate(
+      "cycleId" => "cycle-1",
+      "bidIdpk" => "bid-1",
+      "idpk" => "bid-1"
+    )
+
+    assert_equal [{ bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: nil }],
+                 @reservation_client.compensate_calls
+    assert_equal({ "compensated" => true, "released" => true, "remaining" => 100 }, result)
+    log = JSON.parse(@logs.last)
+    assert_equal ["cycle-1", "bid-1", "compensated"], log.values_at("cycleId", "idpk", "outcome")
+  end
+
+  def test_reservation_handlers_are_disabled_by_default
+    @handler = handler(reservation_enabled: false)
+
+    assert_raises(EnergySharkSaga::SagaReservationDisabled) do
+      @handler.reserve("cycleId" => "cycle-1", "bidIdpk" => "bid-1")
+    end
+    assert_empty @reservation_client.reserve_calls
+  end
+
+  def test_rails_reservation_client_sends_secret_header_and_existing_bid_idpk
+    raw_response = Struct.new(:code, :body) do
+      def each_header
+        {}.each
+      end
+    end.new("200", '{"reserved":true}')
+    http = Object.new
+    http.define_singleton_method(:request) do |request|
+      @request = request
+      raw_response
+    end
+    http.define_singleton_method(:request_seen) { @request }
+    http.define_singleton_method(:use_ssl=) { |_value| }
+    http.define_singleton_method(:open_timeout=) { |_value| }
+    http.define_singleton_method(:read_timeout=) { |_value| }
+    client = EnergySharkSaga::RailsReservationClient.new(
+      base_url: "http://rails.private",
+      secret: "runtime-secret",
+      http_factory: ->(_uri) { http }
+    )
+
+    response = client.reserve(bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: "swap-1")
+
+    request = http.request_seen
+    assert_equal 200, response.status
+    assert_equal "/internal/saga/reservations/reserve", request.path
+    assert_equal "runtime-secret", request["X-Saga-Internal-Secret"]
+    assert_equal(
+      { "bidIdpk" => "bid-1", "cycleId" => "cycle-1", "swapId" => "swap-1" },
+      JSON.parse(request.body)
+    )
+  end
+
+  def test_rails_reservation_client_retries_a_transient_response_once_with_the_same_bid_idpk
+    raw_response = Struct.new(:code, :body) do
+      def each_header
+        {}.each
+      end
+    end
+    http = Object.new
+    responses = [raw_response.new("503", "{}"), raw_response.new("200", '{"reserved":true}')]
+    requests = []
+    http.define_singleton_method(:request) do |request|
+      requests << request
+      responses.shift
+    end
+    http.define_singleton_method(:use_ssl=) { |_value| }
+    http.define_singleton_method(:open_timeout=) { |_value| }
+    http.define_singleton_method(:read_timeout=) { |_value| }
+    sleeps = []
+    client = EnergySharkSaga::RailsReservationClient.new(
+      base_url: "http://rails.private",
+      secret: "runtime-secret",
+      http_factory: ->(_uri) { http },
+      sleeper: ->(seconds) { sleeps << seconds }
+    )
+
+    response = client.reserve(bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: "swap-1")
+
+    assert_equal 200, response.status
+    assert_equal [1], sleeps
+    assert_equal 2, requests.length
+    assert_equal ["bid-1", "bid-1"], requests.map { |request| JSON.parse(request.body).fetch("bidIdpk") }
+    assert_equal ["cycle-1", "cycle-1"], requests.map { |request| JSON.parse(request.body).fetch("cycleId") }
   end
 
   def test_propose_persists_the_task_token_before_calling_wallet_and_waits_for_the_event
@@ -848,13 +1051,15 @@ class SagaHandlerTest < Minitest::Test
 
   private
 
-  def handler(token_verifier: @token_verifier)
+  def handler(token_verifier: @token_verifier, reservation_enabled: true)
     EnergySharkSaga::TaskHandler.new(
       token_store: @tokens,
       callbacks: @callbacks,
       wallet_factory: -> { @wallet },
       broker_factory: -> { @broker },
       token_verifier: token_verifier,
+      reservation_client_factory: -> { @reservation_client },
+      reservation_enabled: reservation_enabled,
       clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) },
       logger: ->(message) { @logs << message }
     )

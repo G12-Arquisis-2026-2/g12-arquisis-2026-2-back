@@ -55,6 +55,10 @@ Las Lambdas llaman a la wallet por HTTP y publican los mensajes que les correspo
 - `502`, `503` y `504`: reintentar con backoff y la misma `Idempotency-Key`.
 - `422 IDEMPOTENCY_MISMATCH`, `401` y `404`: no reintentar automáticamente; propagar el error al manejo explícito de la saga.
 
+La reserva y compensación local se ejecutan mediante un endpoint interno autenticado de Rails, no mediante una conexión Lambda→PostgreSQL. El endpoint recibe solo el `bidIdpk`, bloquea el bid/oferta y persiste las respuestas de ambas operaciones en `market_bids.saga_reservation`, para que un reintento devuelva el mismo resultado sin duplicar efectos. La reserva sigue el modelo E2: incrementa `reserved_quantity`; el `remaining` de inventario se consume al liquidar, y la oferta publica lo disponible (`remaining - reserved_quantity`). Una reserva insuficiente encola `bid-rejected` en la misma transacción y la ASL actual sigue su ruta `Falla`. La compensación libera la reserva y encola `offer-updated` atómicamente.
+
+El endpoint requiere un secreto compartido almacenado en Secrets Manager y se habilita con `SAGA_RESERVATION_ENABLED` (por defecto `false`). Rails y Lambda leen el secreto en runtime usando `SAGA_RESERVATION_SECRET_ID`; Rails lo cachea por cinco minutos. El Nginx público devuelve 404 para la ruta, mientras el listener privado separado requiere que el Security Group solo permita TCP/8080 desde el Security Group de las Lambdas. Antes de activar la bandera, infraestructura debe configurar la ruta privada Lambda→EC2; no se debe dirigir la Lambda al dominio público/API Gateway.
+
 Cada estado de espera tiene un timeout y una ruta de error o compensación que deja la operación en un estado terminal y libera las reservas locales que ya no correspondan. Los reintentos de tareas no generan nuevas claves de idempotencia. Los tokens y secretos no se escriben en logs; los roles solo reciben los permisos necesarios para sus tareas y callbacks.
 
 ## Justificación

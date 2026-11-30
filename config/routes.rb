@@ -66,4 +66,9 @@ Rails.application.routes.draw do
   get  '/events/feed',   to: 'event_feed#index'
   get  '/events/stream', to: 'event_feed#stream'
   post '/events/newrelic-webhook', to: 'new_relic_webhooks#create'
+
+  namespace :internal do
+    post "saga/reservations/reserve", to: "saga_reservations#reserve"
+    post "saga/reservations/compensate", to: "saga_reservations#compensate"
+  end
 end
