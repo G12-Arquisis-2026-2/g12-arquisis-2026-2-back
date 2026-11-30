@@ -1,11 +1,14 @@
 locals {
   saga_lambda_handlers = {
+    reservar        = "reservar"
     proponer        = "proponer"
     avisar          = "avisar"
     cancelar        = "cancelar"
-    aceptar         = "aceptar"
-    verificar       = "verificar"
+    compensar       = "compensar"
     reconciliar     = "reconciliar"
+    verificar       = "verificar"
+    revisar-plazo   = "revisar_plazo"
+    aceptar         = "aceptar"
   }
   saga_lambda_package = "${path.module}/../lambdas/saga/dist/saga.zip"
 }
@@ -39,12 +42,13 @@ resource "aws_lambda_function" "saga_task" {
   depends_on = [
     aws_iam_role_policy.saga_lambda,
     aws_iam_role_policy_attachment.saga_lambda_logs,
+    aws_cloudwatch_log_group.saga_lambda,
   ]
 }
 
 resource "aws_cloudwatch_log_group" "saga_lambda" {
-  for_each = aws_lambda_function.saga_task
+  for_each = local.saga_lambda_handlers
 
-  name              = "/aws/lambda/${each.value.function_name}"
+  name              = "/aws/lambda/${local.prefix}-${each.key}"
   retention_in_days = 14
 }

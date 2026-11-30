@@ -492,6 +492,30 @@ module EnergySharkSaga
       log_invalid_verification(state, data || {}, "invalid_input")
     end
 
+    def revisar_plazo(event)
+      state = event
+      data = saga_data(state)
+      latency_seconds = Integer(ENV.fetch("WALLET_LATENCY_SECONDS", "5"))
+      raise ArgumentError, "WALLET_LATENCY_SECONDS debe ser positivo" if latency_seconds.negative?
+
+      deadlines = [data["expiresAt"], data["closesAt"]].compact.filter_map do |value|
+        Time.iso8601(value.to_s)
+      rescue ArgumentError
+        nil
+      end
+      eligible = !deadlines.empty? && deadlines.all? { |deadline| @clock.call + latency_seconds < deadline }
+      idpk = correlation_idpk(data, state)
+      emit_log("revisar-plazo", state, idpk, eligible ? "eligible" : "ineligible",
+               walletLatencySeconds: latency_seconds)
+      { "eligible" => eligible }
+    rescue KeyError, ArgumentError, TypeError => error
+      state ||= event
+      data ||= saga_data(state)
+      emit_log("revisar-plazo", state, correlation_idpk(data, state), "request_failed",
+               error: error.class.name)
+      raise
+    end
+
     def reconcile(event)
       state = event
       data = saga_data(state)
@@ -818,5 +842,9 @@ end
 
 def reconciliar(event:, context:)
   EnergySharkSaga.default_handler.reconcile(event)
+end
+
+def revisar_plazo(event:, context:)
+  EnergySharkSaga.default_handler.revisar_plazo(event)
 end
 

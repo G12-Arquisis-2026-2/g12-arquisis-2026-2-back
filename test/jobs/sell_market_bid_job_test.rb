@@ -14,6 +14,7 @@ class SellMarketBidJobTest < ActiveSupport::TestCase
 
   setup do
     @old_city = ENV["CITY_ID"]
+    @old_saga_start = ENV["SAGA_START_ENABLED"]
     ENV["CITY_ID"] = "TK3"
     @cycle = Cycle.create!(
       cycle_id: "cycle-sell",
@@ -40,7 +41,26 @@ class SellMarketBidJobTest < ActiveSupport::TestCase
     )
   end
 
-  teardown { ENV["CITY_ID"] = @old_city }
+  teardown do
+    ENV["CITY_ID"] = @old_city
+    @old_saga_start ? ENV["SAGA_START_ENABLED"] = @old_saga_start : ENV.delete("SAGA_START_ENABLED")
+  end
+
+  test "starts the seller saga in the reservation transaction and skips the direct wallet call" do
+    ENV["SAGA_START_ENABLED"] = "true"
+    bid = incoming_bid(quantity: 40)
+
+    with_singleton_stub(WalletClient, :new, lambda { raise "direct wallet call must be disabled" }) do
+      SellMarketBidJob.perform_now(bid.bid_idpk)
+    end
+
+    bid.reload
+    saga = OutboxMessage.find_by!(message_type: "saga-start")
+    assert_equal "seller", saga.routing_key
+    assert_equal bid.bid_idpk, saga.idpk
+    assert_equal bid.proposal_idpk, saga.payload.dig("data", "input", "proposalIdpk")
+    assert_equal 40, saga.payload.dig("data", "input", "quantity")
+  end
 
   test "reserves capacity before proposing a wallet swap and never handles the bid twice" do
     bid = incoming_bid(quantity: 40)

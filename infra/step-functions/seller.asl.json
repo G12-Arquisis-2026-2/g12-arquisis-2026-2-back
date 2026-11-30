@@ -35,7 +35,18 @@
           "Next": "Falla"
         }
       ],
-      "Next": "Proponer"
+      "Next": "EvaluarReserva"
+    },
+    "EvaluarReserva": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reservation.result.reserved",
+          "BooleanEquals": true,
+          "Next": "Proponer"
+        }
+      ],
+      "Default": "Rechazado"
     },
     "Proponer": {
       "Type": "Task",
@@ -60,6 +71,12 @@
           "IntervalSeconds": 2,
           "BackoffRate": 2,
           "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": ["Wallet429"],
+          "IntervalSeconds": 30,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
         }
       ],
       "Catch": [
@@ -79,21 +96,6 @@
         {
           "Variable": "$.proposalEvent.type",
           "StringEquals": "swap-proposed",
-          "Next": "AvisarYEsperarCierre"
-        },
-        {
-          "Variable": "$.proposalEvent.state",
-          "StringEquals": "proposed",
-          "Next": "AvisarYEsperarCierre"
-        },
-        {
-          "Variable": "$.proposalEvent.status",
-          "StringEquals": "proposed",
-          "Next": "AvisarYEsperarCierre"
-        },
-        {
-          "Variable": "$.proposalEvent.swapId",
-          "IsPresent": true,
           "Next": "AvisarYEsperarCierre"
         }
       ],
@@ -117,7 +119,7 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "States.TaskFailed"
+            "Lambda.TooManyRequestsException"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -141,11 +143,6 @@
         {
           "Variable": "$.closureEvent.type",
           "StringEquals": "swap-settled",
-          "Next": "Reconciliar"
-        },
-        {
-          "Variable": "$.closureEvent.state",
-          "StringEquals": "settled",
           "Next": "Reconciliar"
         },
         {
@@ -200,7 +197,33 @@
           "Next": "Falla"
         }
       ],
-      "Next": "Liquidado"
+      "Next": "EvaluarReconciliacion"
+    },
+    "EvaluarReconciliacion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "settled",
+          "Next": "Liquidado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "cancelled",
+          "Next": "Compensar"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "expired",
+          "Next": "Compensar"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "proposed",
+          "Next": "Cancelar"
+        }
+      ],
+      "Default": "Falla"
     },
     "Cancelar": {
       "Type": "Task",
@@ -225,6 +248,12 @@
           "IntervalSeconds": 2,
           "BackoffRate": 2,
           "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": ["Wallet429"],
+          "IntervalSeconds": 30,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
         }
       ],
       "Catch": [
@@ -279,6 +308,10 @@
     },
     "Cancelado": {
       "Type": "Succeed"
+    },
+    "Rechazado": {
+      "Type": "Succeed",
+      "Comment": "bid-rejected"
     },
     "Falla": {
       "Type": "Fail",

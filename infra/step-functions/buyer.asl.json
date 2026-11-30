@@ -117,6 +117,12 @@
           "IntervalSeconds": 2,
           "BackoffRate": 2,
           "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": ["Wallet429"],
+          "IntervalSeconds": 30,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
         }
       ],
       "Catch": [
@@ -145,16 +151,6 @@
         {
           "Variable": "$.acceptEvent.type",
           "StringEquals": "swap-settled",
-          "Next": "Reconciliar"
-        },
-        {
-          "Variable": "$.acceptEvent.state",
-          "StringEquals": "settled",
-          "Next": "Reconciliar"
-        },
-        {
-          "Variable": "$.acceptEvent.status",
-          "StringEquals": "settled",
           "Next": "Reconciliar"
         },
         {
@@ -199,7 +195,33 @@
           "Next": "Falla"
         }
       ],
-      "Next": "Liquidado"
+      "Next": "EvaluarReconciliacion"
+    },
+    "EvaluarReconciliacion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "settled",
+          "Next": "Liquidado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "cancelled",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "expired",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "proposed",
+          "Next": "Rechazado"
+        }
+      ],
+      "Default": "Falla"
     },
     "Rechazado": {
       "Type": "Succeed"
