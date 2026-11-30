@@ -62,8 +62,22 @@ class SellMarketBidJobTest < ActiveSupport::TestCase
     saga = OutboxMessage.find_by!(message_type: "saga-start")
     assert_equal "seller", saga.routing_key
     assert_equal bid.bid_idpk, saga.idpk
-    assert_equal bid.proposal_idpk, saga.payload.dig("data", "input", "proposalIdpk")
-    assert_equal 40, saga.payload.dig("data", "input", "quantity")
+    assert_equal(
+      {
+        "proposalIdpk" => bid.proposal_idpk,
+        "quantity" => 40,
+        "amount" => 800.0,
+        "offerId" => bid.offer_id,
+        "expiresAt" => bid.expires_at.iso8601,
+        "bidIdpk" => bid.bid_idpk,
+        "bidMsgId" => bid.bid_msg_id,
+        "buyerCity" => bid.buyer_city,
+        "cycleId" => bid.cycle_id,
+        "sellerCity" => "TK3",
+        "pricePerEnergy" => 20.0
+      },
+      saga.payload.dig("data", "input")
+    )
   end
 
   test "with the seller saga turned off, proposes through the direct wallet path without a saga" do
@@ -81,6 +95,21 @@ class SellMarketBidJobTest < ActiveSupport::TestCase
     assert_equal "proposing", bid.status
     assert_equal bid.proposal_idpk, wallet.proposed[:idempotency_key]
     assert_equal 40, wallet.proposed[:give][:amount]
+  end
+
+  test "with the global saga flag unset, proposes directly without creating a saga" do
+    ENV.delete("SAGA_START_ENABLED")
+    ENV["SAGA_SELLER_ENABLED"] = "true"
+    bid = incoming_bid(quantity: 40)
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletClient, :new, wallet) do
+      SellMarketBidJob.perform_now(bid.bid_idpk)
+    end
+
+    assert_not OutboxMessage.exists?(message_type: "saga-start")
+    assert_equal "proposing", bid.reload.status
+    assert_equal bid.proposal_idpk, wallet.proposed[:idempotency_key]
   end
 
   test "reserves capacity before proposing a wallet swap and never handles the bid twice" do

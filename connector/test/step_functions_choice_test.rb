@@ -43,6 +43,33 @@ class StepFunctionsChoiceTest < Minitest::Test
       }
     }
   ].freeze
+  RECONCILIATION_STATUSES = %w[settled proposed cancelled expired rejected not_found unknown].freeze
+  RECONCILIATION_CHOICES = [
+    {
+      file: 'seller.asl.json',
+      expected: {
+        'settled' => 'Liquidado',
+        'proposed' => 'Cancelar',
+        'cancelled' => 'Compensar',
+        'expired' => 'Compensar',
+        'rejected' => 'Compensar',
+        'not_found' => 'Compensar',
+        'unknown' => 'Falla'
+      }
+    },
+    {
+      file: 'buyer.asl.json',
+      expected: {
+        'settled' => 'Liquidado',
+        'proposed' => 'Falla',
+        'cancelled' => 'Rechazado',
+        'expired' => 'Rechazado',
+        'rejected' => 'Rechazado',
+        'not_found' => 'Rechazado',
+        'unknown' => 'Falla'
+      }
+    }
+  ].freeze
 
   def test_wallet_event_envelopes_follow_choice_rules_without_missing_path_failures
     results = []
@@ -66,6 +93,33 @@ class StepFunctionsChoiceTest < Minitest::Test
     assert_empty mismatches, mismatches.join("\n")
   end
 
+  def test_reconciliation_statuses_follow_result_path_without_states_runtime
+    results = []
+    mismatches = []
+
+    RECONCILIATION_CHOICES.each do |choice|
+      asl = load_asl(choice.fetch(:file))
+      states = asl.fetch('States')
+      reconcile = states.fetch('Reconciliar')
+      state = states.fetch('EvaluarReconciliacion')
+      assert_equal '$.reconciliation', reconcile.fetch('ResultPath')
+      assert_equal '$.Payload', reconcile.fetch('ResultSelector').fetch('result.$')
+      assert_equal '$.reconciliation.result.status', state.fetch('Choices').first.fetch('Variable')
+
+      RECONCILIATION_STATUSES.each do |status|
+        envelope = { 'reconciliation' => { 'result' => { 'status' => status } } }
+        actual = evaluate_choice(state, envelope)
+        expected = choice.fetch(:expected).fetch(status)
+        results << [choice.fetch(:file), status, actual]
+        mismatches << "#{choice.fetch(:file)}: #{status}: expected #{expected}, got #{actual}" unless actual == expected
+      end
+    end
+
+    puts "ASL | reconciliation status | branch"
+    results.each { |file, status, branch| puts "#{file} | #{status} | #{branch}" }
+    assert_empty mismatches, mismatches.join("\n")
+  end
+
   # una respuesta 200 sincrona de la wallet completa la tarea con su body, que no trae type:
   # el comprador le pregunta el estado real a la wallet en vez de fallar
   def test_buyer_sync_wallet_body_without_type_goes_to_reconcile
@@ -75,7 +129,52 @@ class StepFunctionsChoiceTest < Minitest::Test
     assert_equal 'Reconciliar', evaluate_choice(state, envelope)
   end
 
+  def test_seller_notify_timeout_reconciles_and_settled_liquidates_without_compensation
+    states = load_asl('seller.asl.json').fetch('States')
+    timeout_catch = catch_for(states.fetch('AvisarYEsperarCierre'), 'States.Timeout')
+
+    assert_equal ['States.Timeout'], timeout_catch.fetch('ErrorEquals')
+    assert_equal '$.notificationFailure', timeout_catch.fetch('ResultPath')
+    assert_equal 'Reconciliar', timeout_catch.fetch('Next')
+    assert_equal 'Cancelar', catch_for(states.fetch('AvisarYEsperarCierre'), 'OtherError').fetch('Next')
+    assert_equal 'EvaluarReconciliacion', states.fetch('Reconciliar').fetch('Next')
+
+    outcome = evaluate_choice(
+      states.fetch('EvaluarReconciliacion'),
+      { 'reconciliation' => { 'result' => { 'status' => 'settled' } } }
+    )
+
+    assert_equal 'Liquidado', outcome
+    refute_equal 'Compensar', outcome
+  end
+
+  def test_buyer_accept_timeout_reconciles_and_settled_liquidates_without_compensation
+    states = load_asl('buyer.asl.json').fetch('States')
+    timeout_catch = catch_for(states.fetch('Aceptar'), 'States.Timeout')
+
+    assert_equal ['States.Timeout'], timeout_catch.fetch('ErrorEquals')
+    assert_equal '$.acceptFailure', timeout_catch.fetch('ResultPath')
+    assert_equal 'Reconciliar', timeout_catch.fetch('Next')
+    assert_equal 'Falla', catch_for(states.fetch('Aceptar'), 'OtherError').fetch('Next')
+    assert_equal 'EvaluarReconciliacion', states.fetch('Reconciliar').fetch('Next')
+
+    outcome = evaluate_choice(
+      states.fetch('EvaluarReconciliacion'),
+      { 'reconciliation' => { 'result' => { 'status' => 'settled' } } }
+    )
+
+    assert_equal 'Liquidado', outcome
+    refute_equal 'Compensar', outcome
+  end
+
   private
+
+  def catch_for(state, error)
+    state.fetch('Catch').find do |catcher|
+      errors = catcher.fetch('ErrorEquals')
+      errors.include?(error) || errors.include?('States.ALL')
+    end
+  end
 
   def load_asl(filename)
     path = File.expand_path("../../infra/step-functions/#{filename}", __dir__)

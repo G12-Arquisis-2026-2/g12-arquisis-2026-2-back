@@ -41,11 +41,13 @@ class AcceptMarketBidJob < ApplicationJob
         status: :pending
       )
       if SagaFlags.buyer?
-        saga_name = message["idpk"].presence || message["msgId"].presence || accept_idpk
+        saga_name = message.fetch("idpk")
         RabbitMQPublisher.start_saga(
           role: :buyer,
           name: saga_name,
           input: {
+            cycleId: bid.cycle_id,
+            closesAt: cycle&.closes_at&.iso8601,
             swapId: bid.swap_id,
             expiresAt: bid.expires_at.iso8601,
             acceptIdpk: accept_idpk,

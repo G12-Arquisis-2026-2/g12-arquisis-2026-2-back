@@ -122,6 +122,44 @@ class SagaReservationServiceTest < ActiveSupport::TestCase
     assert_equal 1, FeedEvent.where(event_type: "saga-compensated").count
   end
 
+  test "compensate without a reservation does not persist the result and later releases a reservation" do
+    bid = incoming_bid
+
+    before_reservation = SagaReservationService.compensate!(bid_idpk: bid.bid_idpk)
+
+    assert_equal(
+      { "compensated" => false, "released" => false, "remaining" => 100, "reason" => "not_reserved" },
+      before_reservation.body
+    )
+    assert_empty bid.reload.saga_reservation
+    assert_equal 0, FeedEvent.where(event_type: "saga-failed").count
+
+    SagaReservationService.reserve!(bid_idpk: bid.bid_idpk)
+    after_reservation = SagaReservationService.compensate!(bid_idpk: bid.bid_idpk)
+
+    assert_equal true, after_reservation.body.fetch("compensated")
+    assert_equal true, after_reservation.body.fetch("released")
+    assert_equal 100, after_reservation.body.fetch("remaining")
+    assert_equal 0, @offer.reload.reserved_quantity
+    assert_equal "rejected", bid.reload.status
+    assert_equal 1, FeedEvent.where(event_type: "saga-compensated").count
+  end
+
+  test "repeated compensate without a reservation does not persist or publish failure" do
+    bid = incoming_bid
+
+    first = SagaReservationService.compensate!(bid_idpk: bid.bid_idpk)
+    second = SagaReservationService.compensate!(bid_idpk: bid.bid_idpk)
+
+    assert_equal first.body, second.body
+    assert_equal "not_reserved", second.body.fetch("reason")
+    assert_empty bid.reload.saga_reservation
+    assert_equal "pending", bid.status
+    assert_equal 0, @offer.reload.reserved_quantity
+    assert_equal 0, FeedEvent.where(event_type: "saga-failed").count
+    assert_equal 0, FeedEvent.where(event_type: "saga-compensated").count
+  end
+
   test "compensate does not release inventory for a settled bid" do
     bid = incoming_bid
     SagaReservationService.reserve!(bid_idpk: bid.bid_idpk)

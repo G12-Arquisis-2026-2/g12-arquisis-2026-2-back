@@ -137,6 +137,13 @@
         },
         {
           "ErrorEquals": [
+            "States.Timeout"
+          ],
+          "ResultPath": "$.acceptFailure",
+          "Next": "Reconciliar"
+        },
+        {
+          "ErrorEquals": [
             "States.ALL"
           ],
           "ResultPath": "$.acceptFailure",
@@ -184,6 +191,25 @@
       "Retry": [
         {
           "ErrorEquals": [
+            "WalletPermanent",
+            "IDEMPOTENCY_MISMATCH"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": ["Wallet429"],
+          "IntervalSeconds": 10,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
+        },
+        {
+          "ErrorEquals": ["WalletTransient"],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": [
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
@@ -225,7 +251,12 @@
         },
         {
           "Variable": "$.reconciliation.result.status",
-          "StringEquals": "proposed",
+          "StringEquals": "rejected",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "not_found",
           "Next": "Rechazado"
         }
       ],
