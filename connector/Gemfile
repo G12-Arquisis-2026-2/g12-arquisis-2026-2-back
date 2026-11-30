@@ -4,5 +4,6 @@ source 'https://rubygems.org'
 # que son internos de bunny 2.24 (ver Gemfile.lock)
 gem 'bunny', '~> 2.24.0'
 gem 'json'
-# solo el cliente de Step Functions (StartExecution de las sagas, ADR8), no todo aws-sdk
+# solo los clientes usados por las sagas, no todo aws-sdk
+gem 'aws-sdk-dynamodb', '~> 1.0'
 gem 'aws-sdk-states', '~> 1.0'
