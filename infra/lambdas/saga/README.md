@@ -1,6 +1,6 @@
 # Lambdas de la saga AD7
 
-Las cuatro funciones de Thomas comparten `handler.rb` y se empaquetan para Ruby 3.3 ejecutando `bash build.sh` desde este directorio. El artefacto `dist/saga.zip` no se versiona; Terraform lo consume para desplegar las funciones.
+Las funciones comparten `handler.rb` y se empaquetan para Ruby 3.3 ejecutando `bash build.sh` desde este directorio. El artefacto `dist/saga.zip` no se versiona; Terraform lo consume para desplegar las funciones.
 
 | Nombre de Lambda | Handler | Uso |
 | --- | --- | --- |
@@ -8,6 +8,8 @@ Las cuatro funciones de Thomas comparten `handler.rb` y se empaquetan para Ruby 
 | `energyshark-avisar` | `handler.avisar` | Guarda el task token de cierre antes de publicar `bid-accepted`; luego espera el evento terminal. |
 | `energyshark-cancelar` | `handler.cancelar` | Persiste el token antes de `POST /swaps/{swapId}/cancel`. |
 | `energyshark-aceptar` | `handler.aceptar` | Persiste el token antes de `POST /swaps/{swapId}/accept`; mantiene la misma clave idempotente en todos los intentos. |
+| `energyshark-verificar` | `handler.verificar` | Verifica firma ES256 y claims del token del swap contra JWKS; usa timeout de 2 s al abrir y 3 s al leer. |
+| `energyshark-reconciliar` | `handler.reconciliar` | Consulta `GET /swaps/{swapId}` con reintentos acotados para 429, 502/503/504 y fallas de red; devuelve status HTTP y status del swap. |
 
 Las funciones leen la tabla `energyshark-task-tokens`, con clave primaria `token_key` y TTL `expires_at`. Proponer indexa por `proposalIdpk`; avisar guarda alias por `swapId` y `proposalIdpk` antes de notificar; aceptar guarda alias por `acceptIdpk` y `swapId`; cancelar guarda alias por `cancelIdpk` y `swapId`. `AvisarYEsperarCierre` combina la publicación y espera en una tarea callback: registrar el token antes de publicar evita que una aceptación rápida llegue antes de que exista el token. El consumer debe buscar los eventos `swap-settled`, `swap-cancelled` y `swap-expired` por `swapId`, y los eventos `swap-proposed` y `swap-rejected` por `data.idpk` (con fallback a `swapId` para el rechazo de una operación ya propuesta).
 
