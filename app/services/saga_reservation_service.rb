@@ -117,9 +117,7 @@ class SagaReservationService
   private_class_method :rejection_reason
 
   def self.reservation_expiry(cycle)
-    now = Time.current
-    expires_at = [now + 60.seconds, cycle.closes_at].compact.min
-    expires_at if expires_at > now
+    SwapExpiry.for(cycle)
   end
   private_class_method :reservation_expiry
 

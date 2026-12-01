@@ -1,6 +1,11 @@
 class NewRelicWebhooksController < ApplicationController
     skip_before_action :authenticate_user!, raise: false
     before_action :verify_webhook_secret!
+
+    # La plantilla del payload vive en el workflow de New Relic, no en el repo. Los workflows mandan
+    # `state` (CREATED, ACTIVATED, CLOSED) y los canales antiguos `current_state` (open, acknowledged,
+    # closed). Supuesto: también se acepta `currentState`, "resolved" y `closed: true`.
+    CLOSED_STATES = %w[CLOSED RESOLVED].freeze
   
     # POST /events/newrelic-webhook
     def create
@@ -8,7 +13,9 @@ class NewRelicWebhooksController < ApplicationController
   
       alert_name  = data['conditionName'] || data['policyName'] || data['title'] || 'Alerta New Relic'
       severity    = (data['severity'] || data['priority'] || 'CRITICAL').to_s.upcase
-      state       = (data['state'] || 'ACTIVATED').to_s.upcase
+      state       = (data['state'] || data['currentState'] || data['current_state'] || 'ACTIVATED').to_s.upcase
+      resolved    = CLOSED_STATES.include?(state) || data['closed'].to_s.casecmp?('true')
+      state       = 'CLOSED' if resolved && !CLOSED_STATES.include?(state)
       incident_id = data['incidentId'] || SecureRandom.uuid
       details     = data['details'] || 'Umbral superado en monitoreo'
       alert_code  = infer_alert_code(alert_name)
@@ -20,19 +27,19 @@ class NewRelicWebhooksController < ApplicationController
         severity: severity
       )
   
-      event = FeedEvent.publish(
-        event_type: state == 'CLOSED' ? 'alert-resolved' : 'alert-triggered',
-        payload: {
-          alertCode: alert_code,
-          title: alert_name,
-          severity: severity,
-          state: state,
-          incidentId: incident_id,
-          details: details
-        }
+      # después del commit, como los demás eventos del feed (MarketFeed)
+      event = MarketFeed.event(
+        resolved ? 'alert-resolved' : 'alert-triggered',
+        cycle_id: nil,
+        alertCode: alert_code,
+        title: alert_name,
+        severity: severity,
+        state: state,
+        incidentId: incident_id,
+        details: details
       )
   
-      render json: { status: 'received', feedEventId: event&.id }, status: :created
+      render json: { status: 'received', feedEventId: event.try(:id) }, status: :created
     end
   
     private
