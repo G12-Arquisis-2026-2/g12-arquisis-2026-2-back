@@ -311,12 +311,37 @@ class SagaHandlerTest < Minitest::Test
     assert_equal "proposal-1", JSON.parse(@logs.last).fetch("idpk")
   end
 
-  def test_reserve_is_disabled_by_default
-    handler = reservation_handler(ReservationClient.new, enabled: false)
+  # Modo local (SAGA_RESERVATION_ENABLED apagado): SellMarketBidJob ya reservó en Rails; la Lambda no lo llama.
+  def test_reserve_in_local_mode_adopts_the_rails_reservation_without_calling_rails
+    client = ReservationClient.new
+    handler = reservation_handler(client, enabled: false)
 
-    assert_raises(EnergySharkSaga::SagaReservationDisabled) do
-      handler.reserve("cycleId" => "cycle-1", "data" => { "bidIdpk" => "bid-1" })
-    end
+    result = handler.reserve("cycleId" => "cycle-1", "data" => { "bidIdpk" => "bid-1", "proposalIdpk" => "proposal-1" })
+
+    assert_equal({ "reserved" => true, "proposalIdpk" => "proposal-1", "mode" => "local" }, result)
+    assert_empty client.calls
+  end
+
+  def test_compensate_in_local_mode_leaves_the_release_to_rails
+    client = ReservationClient.new
+    handler = reservation_handler(client, enabled: false)
+
+    result = handler.compensate("cycleId" => "cycle-1", "data" => { "bidIdpk" => "bid-1" })
+
+    assert_equal true, result["compensated"]
+    assert_equal "local", result["mode"]
+    assert_empty client.calls
+  end
+
+  def test_notify_in_local_mode_saves_the_closure_token_and_does_not_call_rails
+    client = ReservationClient.new
+    handler = reservation_handler(client, enabled: false)
+
+    result = handler.notify_buyer(notify_event)
+
+    assert_equal "swap-1", result["waitingFor"]
+    assert_equal %w[swap-1 proposal-1], @tokens.calls.first[:keys]
+    assert_empty client.calls
   end
 
   def test_reservation_client_retries_a_transient_http_error_once

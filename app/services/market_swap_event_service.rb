@@ -177,7 +177,8 @@ class MarketSwapEventService
   # Con la saga del vendedor, bid-accepted (y su evento del feed) lo encola el endpoint interno que
   # llama la Lambda avisar después de guardar su task token: SagaReservationService.enqueue_bid_accepted!
   def publish_bid_accepted(bid, token, expires_at)
-    return if SagaFlags.seller?
+    # Con reserva remota lo encola la Lambda avisar; en modo local (sin VPC) lo publica Rails aquí.
+    return if SagaFlags.seller? && ENV.fetch("SAGA_RESERVATION_ENABLED", "false") == "true"
 
     MarketFeed.bid_accepted(bid)
     self.class.enqueue_bid_accepted(bid, token, expires_at)
