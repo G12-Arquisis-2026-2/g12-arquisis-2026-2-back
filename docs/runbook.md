@@ -47,14 +47,16 @@
 
 ---
 
-## 5. Alerta: Outbox con Atraso (`OUTBOX_BACKLOG`)
-* **Qué significa:** Existen mensajes pendientes en la tabla `outbox` que llevan más de 30–45 segundos sin poder publicarse hacia RabbitMQ o Step Functions (superando la meta de recuperación de ≤ 60s).
-* **Dónde mirar primero:**
-  1. Tabla `outbox` en PostgreSQL (consultar registros con estado `pending` ordenados por `created_at ASC`) usando `cycleId` e `idpk`.
-  2. Logs del worker despachador del outbox y conectividad de red hacia el broker AMQP / AWS Step Functions.
-* **Primera acción de mitigación:**
-  1. Si el atraso se debe a un microcorte del broker o throttling de AWS, confirmar que el worker de outbox esté activo y reintentando en batch con backoff.
-  2. Si el worker se detuvo, reiniciar el servicio correspondiente (`docker compose restart master1 master2` o worker) para drenar la cola pendiente respetando la clave de idempotencia `idpk`.
+### 5. Alerta: Outbox con atraso (`OUTBOX_BACKLOG`)
+- **Tiempo de detección objetivo:** ≤ 30 segundos.
+- **Canal de aviso:** Email / Slack (New Relic Workflow) y panel Actividad en Vivo (Feed SSE).
+- **1) Qué significa:** Existen mensajes en la tabla `outbox` pendientes de publicación hacia RabbitMQ (`market.{CODE}` o colas de ciudades pares) con una antigüedad superior a 30–45 segundos.
+- **2) Dónde mirar primero:**
+  - En PostgreSQL, revisar las filas pendientes más antiguas (`SELECT id, routing_key, status, created_at FROM outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT 10;`) y correlacionar por `cycleId`, `swapId` e `idpk`.
+  - Revisar estado y logs del contenedor **`connector`**: `docker compose ps connector` y `docker compose logs --tail=100 connector` (verificar errores de conexión AMQP o HTTP contra `/events/outbox`).
+- **3) Primera acción de mitigación:**
+  - Verificar conectividad del contenedor **`connector`** con el broker RabbitMQ y reiniciar el worker si quedó bloqueado: `docker compose restart connector`.
+  - Confirmar en logs que `connector` retome el polling de `GET /events/outbox` y marque los envíos como `sent` en `POST /events/outbox/{id}` dentro de la meta de recuperación (≤ 60s).
 
 ---
 
