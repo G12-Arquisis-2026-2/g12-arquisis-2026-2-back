@@ -1,11 +1,67 @@
 class CyclePresenter
   def self.format(cycle)
-    new(cycle).as_json
+    format_many([cycle]).first
   end
 
-  def initialize(cycle)
+  # Formatea varios ciclos con un número fijo de queries (no una tanda por ciclo): GET /cycles
+  # recorría cada tabla una vez por ciclo y superaba los 30 s del API Gateway.
+  def self.format_many(cycles)
+    cycles = cycles.to_a
+    ActiveRecord::Associations::Preloader.new(records: cycles, associations: :market_strategy).call
+    data = Preloaded.new(cycles)
+    cycles.map { |cycle| new(cycle, data).as_json }
+  end
+
+  # Datos de todos los ciclos cargados en lote, indexados por cycle_id. Cada consulta replica la que
+  # antes se hacía por ciclo, así que el JSON resultante es el mismo.
+  class Preloaded
+    def initialize(cycles)
+      ids = cycles.map(&:cycle_id)
+      @funds = Transaction.where(cycle_id: ids, operation_type: "transfer")
+                          .where("COALESCE(raw_data -> 'data' ->> 'becauseOf', '') = ''")
+                          .group(:cycle_id).sum(:budget_change)
+      @last_tx = latest_by_cycle(Transaction.where(cycle_id: ids), :created_at)
+      @last_prop = latest_by_cycle(Proposal.where(cycle_id: ids), :updated_at)
+      msg_ids = cycles.map(&:report_msg_id).compact
+      @sent_at = msg_ids.empty? ? {} : OutboxMessage.where(msg_id: msg_ids, status: "sent").pluck(:msg_id, :sent_at).to_h
+      @offers = MarketOffer.where(cycle_id: ids, city_id: ENV.fetch("CITY_ID", "TK3")).order(:id)
+                           .group_by(&:cycle_id).transform_values(&:first)
+      @bids = MarketBid.where(cycle_id: ids).order(created_at: :desc).group_by(&:cycle_id)
+      @swaps = SwapIntention.where(cycle_id: ids).order(created_at: :desc).group_by(&:cycle_id)
+      @routes = nil
+      @settlements = AuditLog.where(event_type: "IMBALANCE_SETTLEMENT")
+                             .where("raw_payload ->> 'cycleId' IN (?)", ids.presence || [""])
+                             .order(created_at: :desc)
+                             .group_by { |audit| audit.raw_payload["cycleId"] }
+                             .transform_values(&:first)
+    end
+
+    def funds_received(cycle_id) = @funds.fetch(cycle_id, 0)
+    def last_transaction(cycle_id) = @last_tx[cycle_id]
+    def last_proposal(cycle_id) = @last_prop[cycle_id]
+    def report_sent_at(msg_id) = msg_id && @sent_at[msg_id]
+    def own_offer(cycle_id) = @offers[cycle_id]
+    def bids(cycle_id) = @bids.fetch(cycle_id, [])
+    def swaps(cycle_id) = @swaps.fetch(cycle_id, [])
+    def imbalance_audit(cycle_id) = @settlements[cycle_id]
+
+    def transport_cost(seller_city)
+      @routes ||= DistanceTable.all.index_by(&:destination_code)
+      @routes[seller_city]&.transport_cost
+    end
+
+    private
+
+    # La fila más reciente de cada ciclo (DISTINCT ON), equivalente a order(col: :desc).first por ciclo.
+    def latest_by_cycle(scope, column)
+      scope.select("DISTINCT ON (cycle_id) *").reorder(:cycle_id, column => :desc).index_by(&:cycle_id)
+    end
+  end
+
+  def initialize(cycle, data = Preloaded.new([cycle]))
     @cycle = cycle
     @cycle_id = cycle.cycle_id
+    @data = data
   end
 
   def as_json
@@ -76,10 +132,7 @@ class CyclePresenter
   # 2. Transferencias de fondos acreditadas en la tabla de transacciones.
   # Un transfer con becauseOf es el pago de un give, no fondos de la central: no se suma aquí.
   def funds_received
-    Transaction.where(cycle_id: @cycle_id, operation_type: 'transfer')
-               .where("COALESCE(raw_data -> 'data' ->> 'becauseOf', '') = ''")
-               .sum(:budget_change)
-               .to_f
+    @data.funds_received(@cycle_id).to_f
   end
 
   # 3. Demand statements registrados en la tabla de transacciones
@@ -126,7 +179,7 @@ class CyclePresenter
   def report_sent_at
     return @report_sent_at if defined?(@report_sent_at)
 
-    @report_sent_at = OutboxMessage.find_by(msg_id: @cycle.report_msg_id, status: "sent")&.sent_at
+    @report_sent_at = @data.report_sent_at(@cycle.report_msg_id)
   end
 
   # Seguimiento del reporte: si la ventana cerró sin reporte entregado (missedAt) y si la central
@@ -149,7 +202,7 @@ class CyclePresenter
   end
 
   def own_offer
-    offer = MarketOffer.find_by(cycle_id: @cycle_id, city_id: ENV.fetch("CITY_ID", "TK3"))
+    offer = @data.own_offer(@cycle_id)
     return nil unless offer
 
     {
@@ -164,11 +217,11 @@ class CyclePresenter
   end
 
   def bids_sent
-    MarketBid.where(cycle_id: @cycle_id, side: "buy").order(created_at: :desc).map { |bid| bid_json(bid) }
+    @data.bids(@cycle_id).select { |bid| bid.side == "buy" }.map { |bid| bid_json(bid) }
   end
 
   def bids_received
-    MarketBid.where(cycle_id: @cycle_id, side: "sell").order(created_at: :desc).map { |bid| bid_json(bid) }
+    @data.bids(@cycle_id).select { |bid| bid.side == "sell" }.map { |bid| bid_json(bid) }
   end
 
   def bid_json(bid)
@@ -189,7 +242,7 @@ class CyclePresenter
   end
 
   def swaps
-    SwapIntention.where(cycle_id: @cycle_id).order(created_at: :desc).map do |swap|
+    @data.swaps(@cycle_id).map do |swap|
       {
         id: swap.id,
         idpk: swap.idpk,
@@ -204,17 +257,13 @@ class CyclePresenter
   end
 
   def transport_charges
-    MarketBid.where(cycle_id: @cycle_id, side: "buy", status: "settled").sum do |bid|
-      route = DistanceTable.find_by(destination_code: bid.seller_city)
-      bid.quantity.to_d * (route&.transport_cost || 0).to_d
+    @data.bids(@cycle_id).select { |bid| bid.side == "buy" && bid.status == "settled" }.sum do |bid|
+      bid.quantity.to_d * (@data.transport_cost(bid.seller_city) || 0).to_d
     end.to_f
   end
 
   def imbalance_settlement
-    audit = AuditLog.where(event_type: "IMBALANCE_SETTLEMENT")
-                    .where("raw_payload ->> 'cycleId' = ?", @cycle_id)
-                    .order(created_at: :desc)
-                    .first
+    audit = @data.imbalance_audit(@cycle_id)
     return nil unless audit&.raw_payload.is_a?(Hash)
 
     data = audit.raw_payload.fetch("data", {})
@@ -242,12 +291,12 @@ class CyclePresenter
       operations << { type: "negotiation-report", time: report_sent_at }
     end
 
-    last_tx = Transaction.where(cycle_id: @cycle_id).order(created_at: :desc).first
+    last_tx = @data.last_transaction(@cycle_id)
     if last_tx
       operations << { type: last_tx.operation_type, time: last_tx.created_at }
     end
 
-    last_prop = Proposal.where(cycle_id: @cycle_id).order(updated_at: :desc).first
+    last_prop = @data.last_proposal(@cycle_id)
     if last_prop
       operations << { type: "negotiation-proposal", time: last_prop.updated_at }
     end
