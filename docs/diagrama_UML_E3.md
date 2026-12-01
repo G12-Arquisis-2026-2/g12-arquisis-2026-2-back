@@ -1,6 +1,6 @@
 # Diagrama de componentes · E3
 
-![Diagrama UML de componentes E3](componentes/uml3.drawio.svg)
+![Diagrama UML de componentes E3](componentes/UML3.png)
 
 Versión vectorial editable (draw.io): [`componentes/uml3.drawio.svg`](componentes/uml3.drawio.svg).
 
