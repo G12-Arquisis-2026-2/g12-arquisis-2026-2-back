@@ -1,3 +1,4 @@
+```mermaid
 flowchart TB
     %% Estilos UML Profesionales
     classDef component fill:#f8fafc,stroke:#334155,stroke-width:1.5px,color:#0f172a
@@ -122,3 +123,4 @@ flowchart TB
     AWS_Serverless --o I_Telemetry
     AWS_Serverless -->|"API Audit"| CloudTrail
     EC2 -->|"API Audit"| CloudTrail
+```
