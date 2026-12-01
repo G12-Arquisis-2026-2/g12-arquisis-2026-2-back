@@ -1,4 +1,10 @@
 class NegotiationStrategyService
+  MIN_SELL_PRICE = BigDecimal("0.01")
+
+  def self.allow_below_buyback?
+    ENV["SELL_PRICE_ALLOW_BELOW_BUYBACK"] == "true"
+  end
+
   def self.for_cycle(cycle)
     cycle.with_lock do
       cycle.market_strategy ||= MarketStrategy.current
@@ -16,7 +22,9 @@ class NegotiationStrategyService
     ceiling = cycle.imbalance_price.to_d
     return if floor > ceiling
 
-    price = [[floor * strategy.sell_price_multiplier.to_d, floor].max, ceiling].min.round(2)
+    target = floor * strategy.sell_price_multiplier.to_d
+    minimum = allow_below_buyback? ? MIN_SELL_PRICE : floor
+    price = [[target, minimum].max, ceiling].min.round(2)
     {
       type: "offer",
       cycleId: cycle.cycle_id,

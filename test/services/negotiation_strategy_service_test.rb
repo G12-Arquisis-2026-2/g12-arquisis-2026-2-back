@@ -46,6 +46,63 @@ class NegotiationStrategyServiceTest < ActiveSupport::TestCase
     assert_equal({ offerId: "TK3-cycle", quantity: 200, pricePerEnergy: 231.to_d }, offer[:data])
   end
 
+  test "by default a multiplier below 1 is floored at the buyback price" do
+    with_allow_below_buyback(nil) do
+      @cycle.update!(buyback_price: 45.95)
+      @strategy.update!(sell_price_multiplier: 0.5)
+
+      offer = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200,
+                                                     strategy: @strategy)
+
+      assert_equal BigDecimal("45.95"), offer.dig(:data, :pricePerEnergy)
+    end
+  end
+
+  test "any value other than true keeps the buyback floor" do
+    with_allow_below_buyback("1") do
+      @strategy.update!(sell_price_multiplier: 0.5)
+
+      offer = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200,
+                                                     strategy: @strategy)
+
+      assert_equal 210.to_d, offer.dig(:data, :pricePerEnergy)
+    end
+  end
+
+  test "SELL_PRICE_ALLOW_BELOW_BUYBACK lets the offer go below buyback, rounded to cents" do
+    with_allow_below_buyback("true") do
+      @cycle.update!(buyback_price: 45.95)
+      @strategy.update!(sell_price_multiplier: 0.022)
+
+      offer = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200,
+                                                     strategy: @strategy)
+
+      assert_equal BigDecimal("1.01"), offer.dig(:data, :pricePerEnergy)
+    end
+  end
+
+  test "SELL_PRICE_ALLOW_BELOW_BUYBACK keeps a minimum of 0.01 and the imbalance ceiling" do
+    with_allow_below_buyback("true") do
+      @cycle.update!(buyback_price: 0.5)
+      @strategy.update!(sell_price_multiplier: 0.0001)
+
+      low = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200,
+                                                   strategy: @strategy)
+      assert_equal BigDecimal("0.01"), low.dig(:data, :pricePerEnergy)
+
+      @cycle.update!(buyback_price: 210)
+      @strategy.update!(sell_price_multiplier: 5)
+      high = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200,
+                                                    strategy: @strategy)
+      assert_equal 600.to_d, high.dig(:data, :pricePerEnergy)
+    end
+  end
+
+  test "strategy accepts multipliers above zero only" do
+    assert MarketStrategy.new(sell_price_multiplier: 0.022, max_buy_effective_price_ratio: 1, span_seconds: 60).valid?
+    assert_not MarketStrategy.new(sell_price_multiplier: 0, max_buy_effective_price_ratio: 1, span_seconds: 60).valid?
+  end
+
   test "floors quantities because KWH is an integer asset" do
     offer = NegotiationStrategyService.build_offer(cycle: @cycle, offer_id: "TK3-cycle", quantity: 200.9,
                                                    strategy: @strategy)
@@ -152,5 +209,15 @@ class NegotiationStrategyServiceTest < ActiveSupport::TestCase
     assert_equal "QUANTITY_UNAVAILABLE", NegotiationStrategyService.bid_rejection_reason(
       cycle: @cycle, offer_id: "offer-1", bid: bid, remaining: 10
     )
+  end
+
+  private
+
+  def with_allow_below_buyback(value)
+    previous = ENV["SELL_PRICE_ALLOW_BELOW_BUYBACK"]
+    ENV["SELL_PRICE_ALLOW_BELOW_BUYBACK"] = value
+    yield
+  ensure
+    ENV["SELL_PRICE_ALLOW_BELOW_BUYBACK"] = previous
   end
 end
