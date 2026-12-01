@@ -33,4 +33,17 @@ class MarketStrategiesControllerTest < ActionDispatch::IntegrationTest
     assert_response :unprocessable_entity
     assert_equal original.id, MarketStrategy.current.id
   end
+
+  test "PATCH accepts a sell multiplier below 1 but rejects zero" do
+    patch "/market-strategy", params: { marketStrategy: { sellPriceMultiplier: 0.022 } }
+
+    assert_response :created
+    assert_equal BigDecimal("0.022"), MarketStrategy.current.sell_price_multiplier
+
+    current = MarketStrategy.current
+    patch "/market-strategy", params: { marketStrategy: { sellPriceMultiplier: 0 } }
+
+    assert_response :unprocessable_entity
+    assert_equal current.id, MarketStrategy.current.id
+  end
 end
