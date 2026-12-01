@@ -167,7 +167,99 @@ class StuckSwapsCleanupJobTest < ActiveSupport::TestCase
     assert_predicate intention, :cancelled?
   end
 
+  test "skips a buyer saga intention past grace without raising and still cleans later intentions" do
+    # Así lo deja AcceptMarketBidJob con SAGA_BUYER_ENABLED: input de la saga sin proposalIdpk.
+    buy_bid, buy_intention = create_accepting_buy_bid(swap_id: "swp-buy-1", expires_at: 3.hours.ago)
+    OutboxMessage.create!(
+      msg_id: SecureRandom.uuid,
+      idpk: SecureRandom.uuid,
+      message_type: "saga-start",
+      payload: {
+        "data" => {
+          "role" => "buyer",
+          "input" => { "bidIdpk" => buy_bid.bid_idpk, "acceptIdpk" => buy_bid.accept_idpk, "swapId" => "swp-buy-1" }
+        }
+      },
+      status: "sent",
+      sent_at: 3.hours.ago - 1.minute,
+      routing_key: "buyer",
+      exchange: RabbitMQPublisher::SAGA_EXCHANGE
+    )
+    _sell_bid, sell_intention = create_proposing_bid(swap_id: "swp-sell-1", expires_at: 1.minute.ago)
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletClient, :new, wallet) do
+      StuckSwapsCleanupJob.perform_now
+    end
+
+    assert_equal 1, wallet.cancel_calls
+    assert_equal "swp-sell-1", wallet.cancelled[:swap_id]
+    assert_predicate sell_intention.reload, :cancelled?
+    assert_predicate buy_intention.reload, :pending?
+    assert_nil buy_intention.cancel_idempotency_key
+  end
+
+  test "a malformed saga start is logged and does not stop the cleanup of later intentions" do
+    bad_bid, bad_intention = create_proposing_bid(swap_id: "swp-bad", expires_at: 3.hours.ago)
+    OutboxMessage.create!(
+      msg_id: SecureRandom.uuid,
+      idpk: bad_bid.bid_idpk,
+      message_type: "saga-start",
+      payload: { "data" => { "input" => { "bidIdpk" => bad_bid.bid_idpk } } },
+      status: "sent",
+      sent_at: 3.hours.ago - 1.minute,
+      routing_key: "seller",
+      exchange: RabbitMQPublisher::SAGA_EXCHANGE
+    )
+    _good_bid, good_intention = create_proposing_bid(swap_id: "swp-good", expires_at: 1.minute.ago)
+    wallet = SuccessfulWallet.new
+    logged = []
+
+    with_singleton_stub(StructuredLogger, :error, ->(message, **fields) { logged << [message, fields] }) do
+      with_singleton_stub(WalletClient, :new, wallet) do
+        StuckSwapsCleanupJob.perform_now
+      end
+    end
+
+    assert_predicate good_intention.reload, :cancelled?
+    assert_predicate bad_intention.reload, :pending?
+    assert_equal ["stuck_swap_cleanup_skipped"], logged.map(&:first)
+    assert_equal "KeyError", logged.first.last[:error]
+    assert_equal bad_intention.idpk, logged.first.last[:idpk]
+  end
+
   private
+
+  def create_accepting_buy_bid(swap_id:, expires_at:)
+    accept_idpk = SecureRandom.uuid
+    bid = MarketBid.create!(
+      cycle_id: @cycle.cycle_id,
+      offer_id: "HGW-cycle-stuck-swap",
+      bid_idpk: SecureRandom.uuid,
+      bid_msg_id: SecureRandom.uuid,
+      side: "buy",
+      buyer_city: "TK3",
+      seller_city: "HGW",
+      quantity: 10,
+      price_per_energy: 20,
+      amount: 200,
+      status: "accepting",
+      accept_idpk: accept_idpk,
+      swap_id: swap_id,
+      expires_at: expires_at,
+      raw_payload: {}
+    )
+    intention = SwapIntention.create!(
+      idpk: accept_idpk,
+      cycle_id: @cycle.cycle_id,
+      give_amount: 10,
+      take_amount: 200,
+      expires_at: expires_at,
+      swap_id: swap_id,
+      status: :pending
+    )
+    [bid, intention]
+  end
 
   def create_proposing_bid(swap_id: nil, expires_at:, proposal_idpk: nil)
     proposal_idpk ||= SecureRandom.uuid

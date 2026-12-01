@@ -40,6 +40,14 @@ class WalletTransient < WalletRequestError
   end
 end
 
+# Clases de nivel superior a propósito: el runtime de Ruby reporta errorType "Function<NombreDeClase>"
+# y los ErrorEquals del ASL usan ese nombre (además del corto, que llega por SendTaskFailure).
+class RailsReservationTransient < WalletRequestError
+  def initialize(message)
+    super("RailsReservationTransient", message)
+  end
+end
+
 module EnergySharkSaga
   IDPK_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341".freeze
   CITY_CODE = /\A[A-Z0-9_-]{2,8}\z/
@@ -62,6 +70,7 @@ module EnergySharkSaga
   WalletPermanent = ::WalletPermanent
   Wallet429 = ::Wallet429
   WalletTransient = ::WalletTransient
+  RailsReservationTransient = ::RailsReservationTransient
 
   class WalletGateway
     NETWORK_ERRORS = [
@@ -326,7 +335,7 @@ module EnergySharkSaga
         begin
           raw = Timeout.timeout(REQUEST_TIMEOUT_SECONDS) { http.request(request) }
         rescue *WalletGateway::NETWORK_ERRORS => error
-          raise WalletRequestError.new("RailsReservationTransient", error.class.name) if attempts >= MAX_RETRIES
+          raise RailsReservationTransient.new(error.class.name) if attempts >= MAX_RETRIES
 
           attempts += 1
           @sleeper.call(RETRY_DELAY_SECONDS)
@@ -335,7 +344,7 @@ module EnergySharkSaga
 
         response = Response.new(status: raw.code.to_i, body: raw.body.to_s, headers: raw.each_header.to_h)
         return response unless response.status == 429 || response.status >= 500
-        raise WalletRequestError.new("RailsReservationTransient", "HTTP #{response.status}") if
+        raise RailsReservationTransient.new("HTTP #{response.status}") if
           attempts >= MAX_RETRIES
 
         attempts += 1

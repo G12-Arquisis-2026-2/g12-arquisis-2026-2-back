@@ -359,6 +359,8 @@ class SagaHandlerTest < Minitest::Test
     end
 
     assert_equal "RailsReservationTransient", error.error_name
+    # el runtime de Ruby reporta errorType "Function<#{error.class}>": la clase debe llamarse igual
+    assert_equal "RailsReservationTransient", error.class.name
     assert_equal [1], sleeps
   end
 
@@ -1305,6 +1307,53 @@ class SagaDefinitionTest < Minitest::Test
     assert_equal "Falla", states.fetch("EvaluarCompensacion").fetch("Default")
     assert_includes states.fetch("Reservar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
     assert_includes states.fetch("Compensar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
+    assert_includes states.fetch("Reservar").fetch("Retry").first.fetch("ErrorEquals"),
+                    "Function<RailsReservationTransient>"
+    assert_includes states.fetch("Compensar").fetch("Retry").first.fetch("ErrorEquals"),
+                    "Function<RailsReservationTransient>"
+  end
+
+  # En una tarea síncrona (lambda:invoke) el error es la excepción lanzada, y el runtime de Ruby
+  # la reporta como "Function<Clase>" (aws_lambda_ric, lambda_errors.rb). El nombre corto solo llega
+  # por SendTaskFailure en las tareas callback.
+  def test_synchronous_tasks_match_errors_with_the_ruby_runtime_error_type
+    expected = {
+      "buyer" => { "Reconciliar" => %w[WalletPermanent Wallet429 WalletTransient] },
+      "seller" => {
+        "Reconciliar" => %w[WalletPermanent Wallet429 WalletTransient],
+        "Reservar" => %w[RailsReservationTransient],
+        "Compensar" => %w[RailsReservationTransient]
+      }
+    }
+
+    expected.each do |name, tasks|
+      definition = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/#{name}.asl.json")))
+      tasks.each do |task, errors|
+        state = definition.dig("States", task)
+        refute state["Resource"].end_with?("waitForTaskToken"), "#{name}.#{task} debería ser síncrona"
+        retriers = state.fetch("Retry")
+        errors.each do |error|
+          klass = Object.const_get(error)
+          assert_operator klass, :<, WalletRequestError, "#{error} debe ser una clase de nivel superior"
+          assert_equal error, klass.name
+          retrier = retriers.find { |candidate| candidate.fetch("ErrorEquals").include?(error) }
+          refute_nil retrier, "#{name}.#{task} no reintenta #{error}"
+          assert_includes retrier.fetch("ErrorEquals"), "Function<#{error}>",
+                          "#{name}.#{task}: #{error} y Function<#{error}> deben estar en el mismo retrier"
+        end
+      end
+    end
+  end
+
+  def test_reconcile_raises_classes_named_like_the_asl_errors
+    handler = EnergySharkSaga::TaskHandler.new(
+      token_store: nil, callbacks: nil,
+      wallet_factory: -> { raise Timeout::Error },
+      logger: ->(_message) {}
+    )
+
+    error = assert_raises(WalletTransient) { handler.reconcile("swapId" => "swap-1") }
+    assert_equal "WalletTransient", error.class.name
   end
 
   def test_every_callback_task_has_a_timeout_retry_and_catch
