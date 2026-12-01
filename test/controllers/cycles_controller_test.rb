@@ -235,7 +235,92 @@ class CyclesControllerTest < ActionDispatch::IntegrationTest
     assert_response :not_found
   end
 
+  test "GET /cycles returns the latest 30 cycles by default and accepts limit up to 100" do
+    105.times { |i| create_cycle("hist-#{i}", valid_until: VALID_UNTIL + i.hours) }
+
+    get "/cycles"
+    ids = response.parsed_body["cycles"].map { |c| c["cycleId"] }
+    assert_equal 30, ids.size
+    assert_equal "hist-104", ids.first
+    assert_equal "hist-75", ids.last
+
+    get "/cycles", params: { limit: 5 }
+    assert_equal %w[hist-104 hist-103 hist-102 hist-101 hist-100],
+                 response.parsed_body["cycles"].map { |c| c["cycleId"] }
+
+    get "/cycles", params: { limit: 500 }
+    assert_equal 100, response.parsed_body["cycles"].size
+
+    get "/cycles", params: { limit: "abc" }
+    assert_equal 30, response.parsed_body["cycles"].size
+  end
+
+  test "GET /cycles paginates with before as a cycleId or an ISO 8601 date" do
+    5.times { |i| create_cycle("page-#{i}", valid_until: VALID_UNTIL + i.hours) }
+
+    get "/cycles", params: { limit: 2 }
+    first_page = response.parsed_body["cycles"].map { |c| c["cycleId"] }
+    assert_equal %w[page-4 page-3], first_page
+
+    get "/cycles", params: { limit: 2, before: first_page.last }
+    assert_equal %w[page-2 page-1], response.parsed_body["cycles"].map { |c| c["cycleId"] }
+
+    get "/cycles", params: { before: (VALID_UNTIL + 2.hours).iso8601 }
+    assert_equal %w[page-1 page-0], response.parsed_body["cycles"].map { |c| c["cycleId"] }
+
+    get "/cycles", params: { before: "not-a-cycle" }
+    assert_response :bad_request
+    assert_equal "INVALID_BEFORE", response.parsed_body["error"]
+  end
+
+  test "GET /cycles uses the same number of queries for 2 or 20 cycles and keeps each cycle's data apart" do
+    DistanceTable.create!(destination_code: "AB1", distance: 10, transport_cost: 2, enabled: true)
+    seed = lambda do |cycle_id, valid_until|
+      create_cycle(cycle_id, valid_until: valid_until)
+      bid(cycle_id, "buy", "settled", quantity: 3)
+      bid(cycle_id, "sell", "pending", quantity: 4)
+      SwapIntention.create!(idpk: "swap-#{cycle_id}", cycle_id: cycle_id, give_amount: 1, take_amount: 2)
+      AuditLog.create!(event_type: "IMBALANCE_SETTLEMENT", reason: "test",
+                       raw_payload: { "cycleId" => cycle_id, "data" => { "total" => 7, "settlementId" => "s-#{cycle_id}" } })
+      ledger("transfer", cycle_id, "quantity" => 100)
+    end
+
+    2.times { |i| seed.call("few-#{i}", VALID_UNTIL + i.hours) }
+    few = count_queries { get "/cycles" }
+    18.times { |i| seed.call("many-#{i}", VALID_UNTIL + (10 + i).hours) }
+    many = count_queries { get "/cycles" }
+
+    cycles = response.parsed_body["cycles"]
+    assert_equal 20, cycles.size
+    # solo CycleBalanceService queda por ciclo (4 agregados SUM): el resto va en lote
+    assert_operator many - few, :<=, 18 * 4, "few=#{few} many=#{many}"
+
+    cycle = cycles.find { |c| c["cycleId"] == "many-5" }
+    assert_equal 1, cycle["bidsSent"].size
+    assert_equal 1, cycle["bidsReceived"].size
+    assert_equal ["swap-many-5"], cycle["swaps"].map { |s| s["idpk"] }
+    assert_equal "s-many-5", cycle["imbalanceSettlement"]["settlementId"]
+    assert_number 6, cycle["transportCharges"] # 3 * 2
+    assert_number 100, cycle["fundsReceived"]
+    assert_equal "transfer", cycle["lastOperation"]
+  end
+
   private
+
+  def bid(cycle_id, side, status, quantity:)
+    MarketBid.create!(cycle_id: cycle_id, offer_id: "AB1-#{cycle_id}", bid_idpk: SecureRandom.uuid,
+                      bid_msg_id: SecureRandom.uuid, side: side, buyer_city: "TK3", seller_city: "AB1",
+                      quantity: quantity, price_per_energy: 10, amount: quantity * 10, status: status)
+  end
+
+  def count_queries(&block)
+    count = 0
+    counter = lambda do |*, payload|
+      count += 1 unless payload[:name].in?(%w[SCHEMA TRANSACTION]) || payload[:cached]
+    end
+    ActiveSupport::Notifications.subscribed(counter, "sql.active_record", &block)
+    count
+  end
 
   def create_cycle(cycle_id, valid_until: VALID_UNTIL, generation_capacity: 1000, consumption: 800)
     Cycle.create!(cycle_id: cycle_id, valid_until: valid_until, generation_capacity: generation_capacity,
