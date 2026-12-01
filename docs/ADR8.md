@@ -74,3 +74,21 @@ Se opta por la Alternativa 1.
 - **Cero cambios sin mensaje:** tests que fuerzan un error dentro de la transacción y comprueban que no quedan ni el cambio ni la fila, y una consulta que compara ofertas y reportes con sus filas.
 - **Atraso a cero en 60 s o menos:** prueba de caída (detener el backend justo después de un commit y cortar el broker a mitad de mercado), con el gráfico de la métrica en New Relic como evidencia.
 - **Reporte dentro de la ventana:** la misma prueba durante el periodo de cierre.
+
+## Reexamen (1 de diciembre): `bid-accepted` de la saga también pasa por el outbox
+ 
+**Qué cambió.** La decisión dejaba fuera del outbox el `bid-accepted` que publica la tarea "avisar" de la saga del vendedor. Ahora también pasa por el outbox: la Lambda guarda el task token y le pide a Rails, por la red privada, que deje el mensaje en `outbox_messages`. El relay lo publica como cualquier otro. Un reintento no lo duplica, porque se identifica por su `idpk`.
+ 
+**Por qué.** G04 pide que los mensajes de oferta salgan por el outbox. Además, así ese mensaje entra en la métrica de atraso y en el tope por minuto, y la Lambda ya no necesita las credenciales del broker.
+ 
+**Costo.** Las Lambdas que llaman a Rails corren dentro de la VPC, con un endpoint privado hacia Secrets Manager que se cobra por hora. Lo único que queda fuera del outbox son los ack/nack del connector: su registro durable es la cola.
+ 
+## Resultados de las medidas
+ 
+| Medida | Meta | Resultado | Evidencia |
+| --- | --- | --- | --- |
+| Cero cambios sin mensaje | Ningún cambio de estado sin su mensaje | Cumple: escribir al outbox sin una transacción abierta lanza `NoTransactionError`; con rollback no quedan ni el cambio ni la fila | Tests del outbox y del feed |
+| Atraso a 0 en 60 s o menos | 60 s o menos tras la recuperación | Local: ~3 s tras reiniciar el connector, 21–28 s tras reiniciar el broker. Producción (30 nov): [COMPLETAR] s | `evidencia/outbox-lag-30-11.png` |
+| Reporte dentro de la ventana | Sale si el nodo vuelve antes de `validUntil` | Sale si el connector vuelve hasta unos 9 s antes de `validUntil` (en las pruebas salió con 70,7 s y 16,2 s de margen); si vuelve a 3 s, ya no alcanza | Prueba local del 1 dic |
+ 
+El riesgo descrito en "Consecuencias" se confirmó, pero es más acotado de lo previsto: si solo cayó el connector, el reporte sale aunque vuelva a menos de 30 s de `validUntil`.
