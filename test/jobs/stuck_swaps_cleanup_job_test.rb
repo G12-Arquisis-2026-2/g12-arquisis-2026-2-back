@@ -20,8 +20,11 @@ class StuckSwapsCleanupJobTest < ActiveSupport::TestCase
   setup do
     @old_saga_start = ENV["SAGA_START_ENABLED"]
     @old_saga_seller = ENV["SAGA_SELLER_ENABLED"]
+    @old_saga_reservation = ENV["SAGA_RESERVATION_ENABLED"]
     ENV["SAGA_START_ENABLED"] = "true"
     ENV["SAGA_SELLER_ENABLED"] = "true"
+    # Los tests de la gracia de 90 min son con reserva remota; el modo local (25 min) tiene el suyo.
+    ENV["SAGA_RESERVATION_ENABLED"] = "true"
     @cycle = Cycle.create!(
       cycle_id: "cycle-stuck-swap",
       generation_capacity: 1_000,
@@ -45,6 +48,7 @@ class StuckSwapsCleanupJobTest < ActiveSupport::TestCase
   teardown do
     @old_saga_start ? ENV["SAGA_START_ENABLED"] = @old_saga_start : ENV.delete("SAGA_START_ENABLED")
     @old_saga_seller ? ENV["SAGA_SELLER_ENABLED"] = @old_saga_seller : ENV.delete("SAGA_SELLER_ENABLED")
+    @old_saga_reservation ? ENV["SAGA_RESERVATION_ENABLED"] = @old_saga_reservation : ENV.delete("SAGA_RESERVATION_ENABLED")
   end
 
   test "does not cancel or release a swap owned by a saga before the grace period" do
@@ -74,6 +78,26 @@ class StuckSwapsCleanupJobTest < ActiveSupport::TestCase
     end
 
     travel_to(85.minutes.from_now + 1.second) do
+      StuckSwapsCleanupJob.perform_now
+      assert_equal 0, @offer.reload.reserved_quantity
+      assert_equal "expired", bid.reload.status
+      assert_predicate intention.reload, :expired?
+    end
+  end
+
+  test "with local reservation mode releases a no-swap-id saga reservation after 25 minutes, not 90" do
+    ENV["SAGA_RESERVATION_ENABLED"] = "false"
+    bid, intention = create_proposing_bid(expires_at: 2.hours.ago)
+    create_saga_start(bid, status: "sent", sent_at: 5.minutes.ago)
+
+    travel_to(19.minutes.from_now + 59.seconds) do
+      StuckSwapsCleanupJob.perform_now
+      assert_equal 20, @offer.reload.reserved_quantity
+      assert_equal "proposing", bid.reload.status
+      assert_predicate intention.reload, :pending?
+    end
+
+    travel_to(20.minutes.from_now + 1.second) do
       StuckSwapsCleanupJob.perform_now
       assert_equal 0, @offer.reload.reserved_quantity
       assert_equal "expired", bid.reload.status

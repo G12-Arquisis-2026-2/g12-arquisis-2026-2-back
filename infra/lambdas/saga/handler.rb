@@ -503,9 +503,11 @@ module EnergySharkSaga
     def reserve(event)
       state = event
       data = saga_data(state)
+      # Modo local: SellMarketBidJob ya reservó en Rails antes de iniciar la saga.
       unless @reservation_enabled
-        emit_log("reservar", state, correlation_idpk(data, state), "disabled")
-        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
+        proposal_idpk = required(data, "proposalIdpk")
+        emit_log("reservar", state, proposal_idpk, "local_reservation")
+        return { "reserved" => true, "proposalIdpk" => proposal_idpk, "mode" => "local" }
       end
 
       response = @reservation_client_factory.call.reserve(
@@ -536,9 +538,10 @@ module EnergySharkSaga
     def compensate(event)
       state = event
       data = saga_data(state)
+      # Modo local: Rails libera la reserva con swap-cancelled/expired/rejected o StuckSwapsCleanupJob.
       unless @reservation_enabled
-        emit_log("compensar", state, correlation_idpk(data, state), "disabled")
-        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
+        emit_log("compensar", state, correlation_idpk(data, state), "local_release")
+        return { "compensated" => true, "released" => false, "remaining" => 0, "mode" => "local" }
       end
 
       response = @reservation_client_factory.call.compensate(
@@ -736,12 +739,13 @@ module EnergySharkSaga
       proposal = proposal.fetch("data", proposal)
       swap_id = required(proposal, "swapId")
       message_idpk = data["bidAcceptedIdpk"] || stable_id("bid-accepted:#{required(data, 'bidIdpk')}")
+      task_token_store(task_token, [swap_id, data["proposalIdpk"]], nil, proposal["expiresAt"])
+      # Modo local: Rails ya encoló bid-accepted al procesar swap-proposed; solo se espera el cierre.
       unless @reservation_enabled
-        emit_log("avisar", state, message_idpk, "disabled")
-        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
+        emit_log("avisar", state, message_idpk, "waiting_rails_bid_accepted")
+        return { "waitingFor" => swap_id, "idpk" => message_idpk, "mode" => "local" }
       end
 
-      task_token_store(task_token, [swap_id, data["proposalIdpk"]], nil, proposal["expiresAt"])
       response = @reservation_client_factory.call.bid_accepted(
         bid_idpk: required(data, "bidIdpk"),
         cycle_id: required(data, "cycleId"),
