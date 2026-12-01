@@ -1,0 +1,180 @@
+@startuml
+skinparam componentStyle uml2
+skinparam linetype ortho
+skinparam monochrome true
+skinparam shadowing false
+skinparam backgroundColor #FFFFFF
+skinparam nodesep 50
+skinparam ranksep 60
+skinparam padding 8
+
+skinparam node {
+  BackgroundColor #F4F4F5
+  BorderColor #3F3F46
+}
+
+skinparam component {
+  BackgroundColor #FFFFFF
+  BorderColor #27272A
+}
+
+skinparam interface {
+  BackgroundColor #FFFFFF
+  BorderColor #18181B
+}
+
+' ==========================================
+' 1. ZONA SUPERIOR: FRONTEND, AUTH0 Y API GATEWAY
+' ==========================================
+node "AWS S3 + CloudFront" as Node_Frontend {
+  component [React SPA\n(Pages, ApiService, Axios)] as SPA
+}
+
+node "Auth0 (Externo)" as Node_Auth {
+  component [Auth0 Provider & JWKS] as Auth0
+}
+
+node "AWS API Gateway" as Node_Edge {
+  component [API Gateway & Authorizer] as APIGW
+}
+
+interface "I_OAuth2_JWKS" as I_Auth
+Auth0 -up- I_Auth
+SPA --( I_Auth
+APIGW --( I_Auth
+
+interface "I_REST_API" as I_REST
+APIGW -left- I_REST
+SPA --( I_REST
+
+' ==========================================
+' 2. ZONA CENTRAL: SERVERLESS (IaC) | EC2 | OBSERVABILIDAD
+' ==========================================
+node "AWS Serverless (IaC E3)" as Node_Serverless {
+  component [Step Functions:\nSaga Vendedor] as SFN_Seller
+  component [Step Functions:\nSaga Comprador] as SFN_Buyer
+  component [Funciones Lambda Saga] as Lambdas
+  component [Task Token Store] as TokenStore
+  component [AWS Secrets Manager] as Secrets
+
+  SFN_Seller ..> Lambdas
+  SFN_Buyer ..> Lambdas
+
+  interface "I_SecretsProvider" as I_Secrets
+  Secrets -down- I_Secrets
+  Lambdas --( I_Secrets
+}
+
+node "AWS EC2" as Node_EC2 {
+  component [Nginx Reverse Proxy\n(api & stream)] as Nginx
+
+  component "Docker Compose" as Docker_Env {
+    component [Rails API + Solid Queue\n(Puma)] as Web
+    component [Connector + Outbox/Saga Relay\n(MasterClient)] as Connector
+  }
+
+  component "PostgreSQL" as DB_Env {
+    component [Dominio & Ledger] as CoreDB
+    component [Tabla Outbox] as Outbox
+    component [Tabla feed_events] as FeedDB
+  }
+
+  Nginx ..> Web
+
+  interface "I_InternalOutboxHTTP" as I_Master
+  Web -right- I_Master
+  Connector --( I_Master
+
+  interface "I_DomainPersistence" as I_DB
+  CoreDB -up- I_DB
+  Web --( I_DB
+
+  interface "I_OutboxPersistence" as I_Outbox
+  Outbox -up- I_Outbox
+  Web --( I_Outbox
+
+  interface "I_FeedEventsStore" as I_Feed
+  FeedDB -up- I_Feed
+  Web --( I_Feed
+}
+
+node "Observabilidad y Auditoría AWS" as Node_Obs {
+  component [New Relic\n(APM Web + CloudWatch)] as NewRelic
+  component [AWS CloudTrail + S3 Bucket] as CloudTrail
+}
+
+' ==========================================
+' 3. ZONA INFERIOR: SISTEMAS EXTERNOS DEL CURSO
+' ==========================================
+node "Wallet Externa" as Node_Wallet {
+  component [Wallet API v3 & JWKS] as Wallet
+}
+
+node "Broker Central" as Node_Broker {
+  component [RabbitMQ Broker\n(city.TK3.q, market.TK3)] as Broker
+}
+
+' ==========================================
+' CONEXIONES DE FRONTERA (SIN CRUCES)
+' ==========================================
+
+' --- Arriba <-> EC2 ---
+interface "I_HTTP_Proxy" as I_HTTP
+Nginx -up- I_HTTP
+APIGW --( I_HTTP
+
+interface "I_SSE_Stream (stream)" as I_SSE
+Nginx -up- I_SSE
+SPA --( I_SSE
+
+' --- Izquierda (Serverless) <-> Centro (EC2) ---
+interface "I_SagaExecution" as I_SFN
+SFN_Seller -right- I_SFN
+SFN_Buyer -right- I_SFN
+Connector --( I_SFN
+
+interface "I_TaskTokenStore" as I_Tokens
+TokenStore -right- I_Tokens
+Lambdas --( I_Tokens
+Connector --( I_Tokens
+
+interface "I_InternalSaga (:8080)" as I_InternalSaga
+Nginx -left- I_InternalSaga
+Lambdas --( I_InternalSaga
+
+Web --( I_Secrets
+
+' --- Serverless & EC2 <-> Abajo (Wallet y Broker) ---
+interface "I_WalletAPI_v3" as I_Wallet
+Wallet -up- I_Wallet
+Lambdas --( I_Wallet
+Web --( I_Wallet
+
+interface "I_AMQPMessaging" as I_AMQP
+Broker -up- I_AMQP
+Connector --( I_AMQP
+
+' --- EC2 & Serverless <-> Derecha (Observabilidad) ---
+interface "I_APM_Metrics" as I_Telemetry
+NewRelic -left- I_Telemetry
+Web --( I_Telemetry
+Node_Serverless --( I_Telemetry
+
+interface "I_AWSAuditEvents" as I_Audit
+CloudTrail -left- I_Audit
+Node_EC2 --( I_Audit
+Node_Serverless --( I_Audit
+
+' ==========================================
+' RESTRICCIONES DE LAYOUT
+' ==========================================
+Node_Auth -[hidden]right- Node_Frontend
+Node_Frontend -[hidden]right- Node_Edge
+Node_Edge -[hidden]down- Node_EC2
+Node_Serverless -[hidden]right- Node_EC2
+Node_EC2 -[hidden]right- Node_Obs
+Node_Serverless -[hidden]down- Node_Wallet
+Node_EC2 -[hidden]down- Node_Broker
+Node_Wallet -[hidden]right- Node_Broker
+
+@enduml

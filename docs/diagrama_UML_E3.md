@@ -1,8 +1,9 @@
 # Diagrama de componentes · E3
 
-![Diagrama UML de componentes E3](uml/diagramauml3.png)
+![Diagrama UML de componentes E3](uml/UML3final.png)
 
-Versión vectorial editable (draw.io): [`uml/diagramauml3.svg`](uml/diagramauml3.svg).
+Fuente editable: [`uml/UML3.puml`](uml/UML3.puml) 
+Versión vectorial editable (draw.io): [`uml/UML3final.drawio.svg`](uml/UML3final.drawio.svg).
 
 **Notación.** Cada interfaz se dibuja como un círculo (*lollipop*) unido al componente que la **provee**. Un semicírculo (*socket*) indica que un componente **requiere** esa interfaz. Cuando un componente provee y otro requiere la misma interfaz, se ve el ensamble *ball-and-socket*. Las flechas punteadas representan dependencias internas de ejecución dentro de un mismo nodo (como el enrutamiento interno de `Nginx` hacia `web` o la invocación de tareas Lambda desde las máquinas de estados).
 
