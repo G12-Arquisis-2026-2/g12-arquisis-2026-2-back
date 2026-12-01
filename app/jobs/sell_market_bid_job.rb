@@ -68,11 +68,10 @@ class SellMarketBidJob < ApplicationJob
   private
 
   def reserve!(bid, offer, cycle)
-    now = Time.current
     price = offer.price_per_energy.to_d
     amount = (bid.quantity * price).round(2)
-    expires_at = [now + 60.seconds, cycle.closes_at].compact.min
-    return false if expires_at <= now
+    expires_at = SwapExpiry.for(cycle)
+    return false unless expires_at
 
     proposal_idpk = SecureRandom.uuid
     bid.update!(

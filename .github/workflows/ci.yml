@@ -33,3 +33,61 @@ jobs:
             echo "::endgroup::"
           done
           exit $status
+
+  rails-tests:
+    name: Tests de Rails
+    runs-on: ubuntu-latest
+    # misma versión de Postgres que docker-compose.yml y docker-compose.prod.yml
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    # solo valores de prueba: los tests usan dobles para la wallet, AWS y el broker
+    env:
+      RAILS_ENV: test
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/e0_test
+      CITY_ID: TK3
+      NEW_RELIC_AGENT_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+
+      # no hay .ruby-version: la versión es la del Dockerfile (ARG RUBY_VERSION=3.3)
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+
+      - name: Preparar la base
+        run: bin/rails db:prepare
+
+      - name: Correr tests
+        run: bin/rails test
+
+  lambda-tests:
+    name: Tests de las Lambdas de la saga
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/lambdas/saga
+    steps:
+      - uses: actions/checkout@v4
+
+      # runtime ruby3.3 de las Lambdas
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+          bundler-cache: true
+          working-directory: infra/lambdas/saga
+
+      # usa connector/test/support/samples y infra/step-functions del mismo checkout
+      - name: Correr tests
+        run: bundle exec ruby test/handler_test.rb
