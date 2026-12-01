@@ -1,9 +1,8 @@
 # Diagrama de componentes · E3
 
-![Diagrama UML de componentes E3](uml/UML3final.png)
+![Diagrama UML de componentes E3](uml/diagrama_uml_e3.png)
 
-Fuente editable: [`uml/UML3.puml`](uml/UML3.puml) 
-Versión vectorial editable (draw.io): [`uml/UML3final.drawio.svg`](uml/UML3final.drawio.svg).
+Versión vectorial editable (draw.io): [`uml/diagrama_uml_e3.drawio.svg`](uml/diagrama_uml_e3.drawio.svg).
 
 **Notación.** Cada interfaz se dibuja como un círculo (*lollipop*) unido al componente que la **provee**. Un semicírculo (*socket*) indica que un componente **requiere** esa interfaz. Cuando un componente provee y otro requiere la misma interfaz, se ve el ensamble *ball-and-socket*. Las flechas punteadas representan dependencias internas de ejecución dentro de un mismo nodo (como el enrutamiento interno de `Nginx` hacia `web` o la invocación de tareas Lambda desde las máquinas de estados).
 
@@ -24,6 +23,9 @@ Versión vectorial editable (draw.io): [`uml/UML3final.drawio.svg`](uml/UML3fina
 | `I_SecretsProvider` | AWS Secrets Manager | Funciones Lambda Saga | API key de la wallet y token interno para el endpoint privado de reservas |
 | `I_TelemetryIngestion` | New Relic APM & Infra | `EC2`, `AWS Serverless` | Métricas de latencia, uso de recursos, métricas de CloudWatch y logs correlacionados (`cycleId`, `swapId`, `idpk`) |
 | `I_CloudAuditLog` | AWS CloudTrail (`energyshark-trail`) | `EC2`, `AWS Serverless` | Registro inmutable multi-región de llamadas a la API de AWS para auditoría de seguridad |
+| `I_DockerRegistry` | AWS ECR (`energyshark-back-*`) | Docker Compose (EC2) | Descarga de imágenes Docker construidas para `web` y `connector` |
+| `I_ServerlessMetrics` | AWS CloudWatch | AWS Serverless | Métricas de ejecución de Step Functions y funciones Lambda |
+| `I_CloudWatchMetrics` | AWS CloudWatch | New Relic | Exportación de métricas de CloudWatch hacia los dashboards y alertas de New Relic |
 
 ## Explicación
 
