@@ -23,6 +23,13 @@ services:
     environment:
       RAILS_ENV: production
       SOLID_QUEUE_IN_PUMA: "true"
+      # t3.small (2 GB), un solo proceso de Puma. Cada stream SSE ocupa un hilo de Puma mientras dura
+      # (máximo 25 s); con 10 hilos y 4 streams quedan 6 para /cycles y el resto.
+      RAILS_MAX_THREADS: ${RAILS_MAX_THREADS:-10}
+      SSE_MAX_STREAMS: ${SSE_MAX_STREAMS:-4}
+      SSE_MAX_SECONDS: ${SSE_MAX_SECONDS:-25}
+      # 10 de Puma + 4 de los streams + Solid Queue (3 hilos, dispatcher y supervisor)
+      DB_POOL: ${DB_POOL:-20}
       AWS_REGION: us-east-2
       SAGA_RESERVATION_ENABLED: ${SAGA_RESERVATION_ENABLED:-false}
       SAGA_RESERVATION_SECRET_ID: ${SAGA_RESERVATION_SECRET_ID:-}
