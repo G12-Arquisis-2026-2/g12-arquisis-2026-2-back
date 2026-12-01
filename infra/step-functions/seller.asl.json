@@ -78,7 +78,8 @@
           "ErrorEquals": ["Wallet429"],
           "IntervalSeconds": 30,
           "BackoffRate": 2,
-          "MaxAttempts": 2
+          "MaxAttempts": 3,
+          "MaxDelaySeconds": 120
         }
       ],
       "Catch": [
@@ -95,6 +96,13 @@
     "EvaluarPropuesta": {
       "Type": "Choice",
       "Choices": [
+        {
+          "Not": {
+            "Variable": "$.proposalEvent.type",
+            "IsPresent": true
+          },
+          "Next": "Reconciliar"
+        },
         {
           "Variable": "$.proposalEvent.type",
           "StringEquals": "swap-proposed",
@@ -121,7 +129,9 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "Lambda.TooManyRequestsException"
+            "Lambda.TooManyRequestsException",
+            "RailsReservationTransient",
+            "Function<RailsReservationTransient>"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -292,7 +302,8 @@
           "ErrorEquals": ["Wallet429"],
           "IntervalSeconds": 30,
           "BackoffRate": 2,
-          "MaxAttempts": 2
+          "MaxAttempts": 3,
+          "MaxDelaySeconds": 120
         }
       ],
       "Catch": [

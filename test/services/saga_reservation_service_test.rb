@@ -61,7 +61,8 @@ class SagaReservationServiceTest < ActiveSupport::TestCase
     assert_equal true, result.body.fetch("reserved")
     assert_equal 40, @offer.reload.reserved_quantity
     assert_equal bid.proposal_idpk, bid.reload.saga_reservation.dig("reserve", "body", "proposalIdpk")
-    assert_equal 1, FeedEvent.where(event_type: "saga-started").count
+    # saga-started lo publica start_saga (los dos roles), no la reserva
+    assert_equal 0, FeedEvent.where(event_type: "saga-started").count
   end
 
   test "reserve is idempotent and only reserves a pending bid once" do
@@ -75,7 +76,7 @@ class SagaReservationServiceTest < ActiveSupport::TestCase
     assert_equal 40, @offer.reload.reserved_quantity
     assert_equal 1, SwapIntention.where(idpk: bid.proposal_idpk).count
     assert_equal 1, OutboxMessage.where(message_type: "offer-updated").count
-    assert_equal 1, FeedEvent.where(event_type: "saga-started").count
+    assert_equal 0, FeedEvent.where(event_type: "saga-started").count
   end
 
   test "insufficient inventory returns the expected business rejection" do

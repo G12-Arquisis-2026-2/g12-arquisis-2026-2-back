@@ -61,7 +61,8 @@ class MarketCycleJobTest < ActiveSupport::TestCase
   public
 
   test "automatically publishes the sellable quantity through the market outbox" do
-    with_singleton_stub(WalletClient, :new, WalletWithBalance.new) do
+    # GET /balance entrega assets.KWH.available (b8909fe); la forma "balances" ya no se lee
+    with_singleton_stub(WalletClient, :new, WalletWithAssets.new) do
       MarketCycleJob.perform_now(@cycle.cycle_id)
     end
 

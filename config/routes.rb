@@ -70,5 +70,6 @@ Rails.application.routes.draw do
   namespace :internal do
     post 'saga/reservations/reserve', to: 'saga_reservations#reserve'
     post 'saga/reservations/compensate', to: 'saga_reservations#compensate'
+    post 'saga/bid-accepted', to: 'saga_reservations#bid_accepted'
   end
 end

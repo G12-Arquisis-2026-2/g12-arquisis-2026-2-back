@@ -3,6 +3,30 @@ class MarketSwapEventService
     new(event).call
   end
 
+  # Encola bid-accepted para el comprador (outbox). Lo usan el camino sin saga (swap-proposed) y el
+  # endpoint interno que llama la Lambda avisar de la saga del vendedor (G04).
+  # idpk: el de la saga (estable), para que un reintento repita la misma operación.
+  def self.enqueue_bid_accepted(bid, token, expires_at, idpk: nil)
+    RabbitMQPublisher.publish(
+      {
+        type: "bid-accepted",
+        cycleId: bid.cycle_id,
+        data: {
+          target: bid.bid_msg_id,
+          offerId: bid.offer_id,
+          quantity: bid.quantity,
+          pricePerEnergy: bid.price_per_energy,
+          amount: bid.amount,
+          swapId: bid.swap_id,
+          swapToken: token,
+          expiresAt: expires_at.iso8601
+        }
+      },
+      idpk: idpk,
+      to_city: bid.buyer_city
+    )
+  end
+
   def initialize(event)
     @event = event
     @data = event.fetch("data")
@@ -76,13 +100,15 @@ class MarketSwapEventService
       end
     end
     if transitioned
-      FeedEvent.publish(
-        event_type: "swap-settled",
-        cycle_id: @event["cycleId"] || bid.cycle_id,
-        swap_id: @data["swapId"],
-        idpk: @data["idpk"] || bid.proposal_idpk || bid.bid_idpk,
-        payload: { status: "settled", side: bid.side }
-      )
+      # Después del commit (esto corre dentro de la transacción del procesador)
+      ids = { cycle_id: @event["cycleId"] || bid.cycle_id, swap_id: @data["swapId"] }
+      MarketFeed.event("swap-settled", **ids, idpk: @data["idpk"] || bid.proposal_idpk || bid.bid_idpk,
+                                       status: "settled", side: bid.side)
+      # La transferencia real en la wallet: vendemos (sale KWH, entra CR) o compramos (al revés)
+      MarketFeed.event("wallet-transfer", **ids, idpk: bid.bid_idpk, side: bid.side,
+                                          direction: bid.side == "sell" ? "out" : "in",
+                                          kwh: bid.quantity, credits: bid.amount&.to_f,
+                                          counterparty: bid.side == "sell" ? bid.buyer_city : bid.seller_city)
       MarketCycleJob.perform_later(bid.cycle_id)
     end
     true
@@ -148,27 +174,13 @@ class MarketSwapEventService
     value["amount"].to_d
   end
 
+  # Con la saga del vendedor, bid-accepted (y su evento del feed) lo encola el endpoint interno que
+  # llama la Lambda avisar después de guardar su task token: SagaReservationService.enqueue_bid_accepted!
   def publish_bid_accepted(bid, token, expires_at)
-    MarketFeed.bid_accepted(bid)
     return if SagaFlags.seller?
 
-    RabbitMQPublisher.publish(
-      {
-        type: "bid-accepted",
-        cycleId: bid.cycle_id,
-        data: {
-          target: bid.bid_msg_id,
-          offerId: bid.offer_id,
-          quantity: bid.quantity,
-          pricePerEnergy: bid.price_per_energy,
-          amount: bid.amount,
-          swapId: bid.swap_id,
-          swapToken: token,
-          expiresAt: expires_at.iso8601
-        }
-      },
-      to_city: bid.buyer_city
-    )
+    MarketFeed.bid_accepted(bid)
+    self.class.enqueue_bid_accepted(bid, token, expires_at)
   end
 
   def publish_bid_rejected(bid)

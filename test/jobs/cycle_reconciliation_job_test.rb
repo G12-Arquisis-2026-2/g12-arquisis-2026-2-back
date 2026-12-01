@@ -84,7 +84,7 @@ class CycleReconciliationJobTest < ActiveSupport::TestCase
   end
 
   def metric_attributes
-    assert_equal ["Metric", "Metric"], @metrics.map(&:first)
+    assert_equal ["LedgerDelta", "LedgerDelta"], @metrics.map(&:first)
     @metrics.map(&:last).tap do |attributes|
       attributes.each do |event|
         assert_equal "ledger.delta", event[:metricName]

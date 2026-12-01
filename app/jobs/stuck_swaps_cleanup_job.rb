@@ -46,7 +46,10 @@ class StuckSwapsCleanupJob < ApplicationJob
         idempotency_key: idempotency_key
       )
 
-      intention.cancelled! if result&.success?
+      if result&.success?
+        intention.cancelled!
+        publish_saga_failed(bid, saga_start, "cancelled_by_cleanup") if saga_start
+      end
     rescue KeyError, ArgumentError => error
       # Un registro malo no debe frenar la limpieza del resto: el job corre cada minuto.
       StructuredLogger.error(
@@ -138,6 +141,14 @@ class StuckSwapsCleanupJob < ApplicationJob
       offer.update!(reserved_quantity: [offer.reserved_quantity - bid.quantity, 0].max)
       bid.update!(status: "expired")
       intention.expired!
+      publish_saga_failed(bid, saga_start, "released_by_cleanup") if saga_start
     end
+  end
+
+  # RF01: una saga que pasó su gracia sin terminar es una falla que Rails sí conoce (una vez por intent:
+  # el intent deja de estar pending). Después del commit.
+  def publish_saga_failed(bid, saga_start, reason)
+    MarketFeed.event("saga-failed", cycle_id: bid.cycle_id, swap_id: bid.swap_id,
+                                    idpk: saga_start.payload.dig("data", "name"), reason: reason, stage: "cleanup")
   end
 end

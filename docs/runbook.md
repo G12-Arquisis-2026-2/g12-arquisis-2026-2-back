@@ -24,6 +24,7 @@
 
 ## 3. Alerta: Ledger Desviado (`LEDGER_DRIFT`)
 * **Qué significa:** Al cierre del ciclo, el balance registrado en la base de datos local de la ciudad no coincide (`abs(delta) > 0`) con el saldo real reportado por `GET /balance` en la wallet externa.
+* **Consulta:** `SELECT max(abs(delta)) OR 0 FROM LedgerDelta` (evento propio de `CycleReconciliationJob`), umbral `> 0` durante 1 minuto.
 * **Dónde mirar primero:**
   1. Logs de reconciliación filtrando por `cycleId` para identificar qué `swapId` o `idpk` generó la diferencia.
   2. Consola de AWS Step Functions buscando ejecuciones del `cycleId` que hayan terminado en estado `FAILED` o con compensación incompleta.
@@ -35,13 +36,14 @@
 ---
 
 ## 4. Alerta: Saga Atascada o Fallando (`SAGA_STUCK_FAILED`)
-* **Qué significa:** Una o más máquinas de estado en AWS Step Functions fallaron (`ExecutionsFailed > 0`) o siguen en estado `RUNNING` más de 60 segundos después del `closesAt` del ciclo.
+* **Qué significa:** Al menos una ejecución de `energyshark-saga-vendedor` o `energyshark-saga-comprador` terminó en `Falla` (`ExecutionsFailed`) o por timeout (`ExecutionsTimedOut`) en los últimos 5 minutos. Un rechazo de negocio (`Rechazado`) no cuenta: termina en éxito. Cada estado que espera tiene timeout (máximo 20 minutos), así que una saga atascada termina como falla o compensación y entra en esta alerta.
+* **Consulta:** `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn`, umbral `> 0` durante 5 minutos. Los nombres de métrica y del atributo del ARN son un supuesto de la integración CloudWatch de New Relic: confirmarlos en el Data Explorer.
 * **Dónde mirar primero:**
   1. Consola de **AWS Step Functions** $\rightarrow$ filtrar ejecuciones por estado `Failed` o `Running` y abrir el grafo visual de estados.
   2. Copiar el `swapId` / `cycleId` / `idpk` del input de la ejecución y buscar la traza exacta en los logs estructurados del backend (`StructuredLogger`).
 * **Primera acción de mitigación:**
   1. Distinguir si el fallo es un rechazo normal de negocio (ej. `SWAP_NOT_PROPOSED` en el comprador) o un error técnico de integración/timeout.
-  2. Si quedó una reserva bloqueada sin completar el pago, verificar que la rama de compensación (`CompensateReservation`) se haya ejecutado correctamente; de lo contrario, liberar la reserva manualmente o mediante reintento idempotente con el mismo `idpk`.
+  2. Si quedó una reserva bloqueada sin completar el pago, verificar que la rama de compensación (estado `Compensar`) se haya ejecutado correctamente; de lo contrario, liberar la reserva manualmente o mediante reintento idempotente con el mismo `idpk`.
 
 ---
 

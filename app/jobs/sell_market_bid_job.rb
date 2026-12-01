@@ -97,6 +97,7 @@ class SellMarketBidJob < ApplicationJob
     )
     SwapIntention.create!(
       idpk: proposal_idpk,
+      cycle_id: bid.cycle_id,
       give_amount: bid.quantity,
       take_amount: amount,
       expires_at: expires_at,

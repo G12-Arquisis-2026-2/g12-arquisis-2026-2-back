@@ -1,0 +1,24 @@
+{
+  "_comment": "Contrato Rails -> Lambdas: los campos que leen los handlers de cada máquina, con el tipo JSON que manda Rails (start_saga). Lo usan infra/lambdas/saga/test/handler_test.rb (SagaInputContractTest) y test/services/saga_input_contract_test.rb.",
+  "seller": {
+    "bidIdpk": "bid-1",
+    "cycleId": "cycle-1",
+    "proposalIdpk": "proposal-1",
+    "quantity": 5,
+    "amount": 10.0,
+    "offerId": "TK3-cycle-1",
+    "expiresAt": "2026-11-29T19:01:00Z"
+  },
+  "buyer": {
+    "cycleId": "cycle-1",
+    "swapId": "swap-1",
+    "sellerCity": "HGW",
+    "swapToken": "signed-token",
+    "offerId": "HGW-cycle-1",
+    "quantity": 5,
+    "amount": 10.0,
+    "acceptIdpk": "accept-1",
+    "expiresAt": "2026-11-29T19:01:00Z",
+    "closesAt": "2026-11-29T19:20:00Z"
+  }
+}

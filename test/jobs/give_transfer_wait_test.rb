@@ -36,9 +36,10 @@ class GiveTransferWaitTest < ActiveJob::TestCase
     assert_enqueued_with(job: NegotiationTimeoutJob, args: [@proposal.idpk, { transfer_attempt: 0 }], at: T0 + 30.seconds)
   end
 
-  test "without transfer, at 30 s exactly one message goes out with the same idpk, same energy and a new msgId" do
+  # negotiation-proposal está retirado (49d6a78): a los 30 s ya no sale un reenvío; solo se cuenta la
+  # espera y se vuelve a mirar 30 s después, hasta MAX_TRANSFER_RETRIES.
+  test "without transfer, at 30 s nothing is sent again and the next check is scheduled" do
     confirm!
-    original = proposal_messages.first
 
     travel_to T0 + 29.seconds
     assert_no_difference -> { proposal_messages.count } do
@@ -46,16 +47,10 @@ class GiveTransferWaitTest < ActiveJob::TestCase
     end
 
     travel_to T0 + 30.seconds
-    assert_difference -> { proposal_messages.count }, 1 do
+    assert_no_difference -> { proposal_messages.count } do
       run_due_jobs
     end
-
-    retried = proposal_messages.last
-    assert_equal @proposal.idpk, retried.idpk
-    assert_not_equal original.msg_id, retried.msg_id
-    assert_not_equal retried.idpk, retried.msg_id
-    assert_equal({ "direction" => "give", "quantity" => 600.0, "pricePerEnergy" => 10.5 }, retried.payload["data"])
-    assert_equal original.payload["data"], retried.payload["data"]
+    assert_equal [@proposal_msg_id], proposal_messages.map(&:msg_id)
 
     @proposal.reload
     assert @proposal.confirmed?
@@ -111,12 +106,12 @@ class GiveTransferWaitTest < ActiveJob::TestCase
     assert_no_enqueued_jobs only: NegotiationTimeoutJob
   end
 
-  test "after 3 retries without transfer the proposal fails with a reason and nothing else is published" do
+  test "after 3 waits without transfer the proposal fails with a reason and nothing is published" do
     confirm!
 
     1.upto(Proposal::MAX_TRANSFER_RETRIES) do |n|
       travel_to T0 + (30 * n).seconds
-      assert_difference -> { proposal_messages.count }, 1 do
+      assert_no_difference -> { proposal_messages.count } do
         run_due_jobs
       end
     end
@@ -170,14 +165,15 @@ class GiveTransferWaitTest < ActiveJob::TestCase
     assert_equal "failed", pending_retry.reload.status
   end
 
-  test "duplicate jobs for the same wait publish a single retry and keep a single follow-up" do
+  test "duplicate jobs for the same wait count it once and keep a single follow-up" do
     confirm!
     2.times { NegotiationTimeoutJob.perform_later(@proposal.idpk, transfer_attempt: 0) }
 
     travel_to T0 + 30.seconds
-    assert_difference -> { proposal_messages.count }, 1 do
+    assert_no_difference -> { proposal_messages.count } do
       run_due_jobs
     end
+    assert_equal 1, @proposal.reload.transfer_retries
 
     follow_ups = enqueued_jobs.select { |job| job["job_class"] == "NegotiationTimeoutJob" }
     assert_equal 1, follow_ups.size
@@ -225,17 +221,18 @@ class GiveTransferWaitTest < ActiveJob::TestCase
     assert_no_enqueued_jobs only: NegotiationTimeoutJob
   end
 
-  test "a retry that cannot be built closes the proposal as failed" do
+  # Sin reenvío no se vuelve a validar la capacidad: perderla no cierra la espera del transfer
+  test "losing capacity after the confirmation does not close the transfer wait" do
     confirm!
-    @cycle.update!(generation_capacity: 100) # ya no queda capacidad vendible: OVER_CAPACITY local
+    @cycle.update!(generation_capacity: 100)
 
     travel_to T0 + 30.seconds
     assert_nothing_raised { run_due_jobs }
 
     @proposal.reload
-    assert @proposal.failed?
-    assert_match(/\AReintento por transfer fallido \(OverCapacityError\)/, @proposal.status_reason)
-    assert_no_enqueued_jobs only: NegotiationTimeoutJob
+    assert @proposal.confirmed?
+    assert_equal 1, @proposal.transfer_retries
+    assert_enqueued_with(job: NegotiationTimeoutJob, args: [@proposal.idpk, { transfer_attempt: 1 }], at: T0 + 60.seconds)
   end
 
   test "a take confirmation does not wait for a transfer" do

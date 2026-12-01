@@ -11,6 +11,19 @@ module Internal
       render_result(SagaReservationService.compensate!(bid_idpk: bid_idpk))
     end
 
+    # Lambda avisar: deja bid-accepted en el outbox (G04)
+    def bid_accepted
+      render_result(SagaReservationService.enqueue_bid_accepted!(
+        bid_idpk: bid_idpk,
+        swap_id: params.require(:swapId),
+        swap_token: params.require(:swapToken),
+        expires_at: params.require(:expiresAt),
+        idpk: params.require(:idpk)
+      ))
+    rescue ArgumentError
+      head :unprocessable_entity
+    end
+
     private
 
     def ensure_enabled
