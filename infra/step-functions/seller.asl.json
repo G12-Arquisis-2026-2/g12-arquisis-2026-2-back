@@ -20,7 +20,8 @@
             "Lambda.ServiceException",
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
-            "RailsReservationTransient"
+            "RailsReservationTransient",
+            "Function<RailsReservationTransient>"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
@@ -187,18 +188,19 @@
         {
           "ErrorEquals": [
             "WalletPermanent",
+            "Function<WalletPermanent>",
             "IDEMPOTENCY_MISMATCH"
           ],
           "MaxAttempts": 0
         },
         {
-          "ErrorEquals": ["Wallet429"],
+          "ErrorEquals": ["Wallet429", "Function<Wallet429>"],
           "IntervalSeconds": 10,
           "BackoffRate": 2,
           "MaxAttempts": 2
         },
         {
-          "ErrorEquals": ["WalletTransient"],
+          "ErrorEquals": ["WalletTransient", "Function<WalletTransient>"],
           "IntervalSeconds": 2,
           "BackoffRate": 2,
           "MaxAttempts": 3
@@ -323,7 +325,8 @@
             "Lambda.AWSLambdaException",
             "Lambda.SdkClientException",
             "States.Timeout",
-            "RailsReservationTransient"
+            "RailsReservationTransient",
+            "Function<RailsReservationTransient>"
           ],
           "IntervalSeconds": 2,
           "BackoffRate": 2,

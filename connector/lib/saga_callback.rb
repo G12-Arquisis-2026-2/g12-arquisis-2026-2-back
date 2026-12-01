@@ -48,7 +48,7 @@ class SagaCallback
       task_token = nil
       item = @dynamodb.get_item(
         table_name: @table_name,
-        key: { 'token_key' => { 'S' => key } },
+        key: { 'token_key' => key },
         consistent_read: true
       ).item
 
@@ -58,14 +58,14 @@ class SagaCallback
         return :done
       end
 
-      task_token = item.dig('task_token', 'S')
+      task_token = item['task_token']
       if task_token.to_s.empty?
         log_event('task_token_missing', event, tokenKey: key)
         clear_failures(event)
         return :done
       end
 
-      expires_at = item.dig('expires_at', 'N').to_s.to_i
+      expires_at = item['expires_at'].to_i
       if expires_at.positive? && expires_at <= @clock.call.to_i
         delete_token(key, task_token)
         log_event('task_token_expired', event, tokenKey: key)
@@ -115,12 +115,14 @@ class SagaCallback
     key.to_s unless key.to_s.empty?
   end
 
+  # el cliente usa simple_attributes (por omision): valores Ruby, no { 'S' => ... }.
+  # get_item devuelve igual valores Ruby (expires_at llega como BigDecimal).
   def delete_token(key, task_token)
     @dynamodb.delete_item(
       table_name: @table_name,
-      key: { 'token_key' => { 'S' => key } },
+      key: { 'token_key' => key },
       condition_expression: 'task_token = :task_token',
-      expression_attribute_values: { ':task_token' => { 'S' => task_token } }
+      expression_attribute_values: { ':task_token' => task_token }
     )
   rescue StandardError => error
     return if error_code(error) == 'ConditionalCheckFailedException'

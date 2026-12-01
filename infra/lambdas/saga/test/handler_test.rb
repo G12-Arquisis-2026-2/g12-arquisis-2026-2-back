@@ -1,7 +1,9 @@
+require "bigdecimal"
 require "json"
 require "minitest/autorun"
 require_relative "../handler"
 require_relative "../../../../connector/test/support/samples"
+require_relative "../../../../connector/lib/saga_callback"
 
 class SagaHandlerTest < Minitest::Test
   class TokenStore
@@ -133,6 +135,61 @@ class SagaHandlerTest < Minitest::Test
       raise response if response.is_a?(Exception)
 
       response
+    end
+  end
+
+  # Imita Aws::DynamoDB::Client con simple_attributes (por omisión) sobre la tabla real:
+  # token_key es S, así que un Hash ({ "S" => ... }) falla igual que en producción.
+  class StrictDynamo
+    Response = Struct.new(:item)
+    ValidationException = Class.new(StandardError)
+
+    attr_reader :puts, :items
+
+    def initialize
+      @puts = []
+      @items = {}
+    end
+
+    def put_item(table_name:, item:)
+      key = string_key!(item)
+      item.each do |name, value|
+        next if value.is_a?(String) || value.is_a?(Integer)
+
+        raise ValidationException, "#{name} debe ser String o Integer, no #{value.class}"
+      end
+      @puts << item
+      @items[key] = item.transform_values { |value| value.is_a?(Integer) ? BigDecimal(value) : value }
+    end
+
+    def get_item(table_name:, key:, consistent_read: false)
+      Response.new(@items[string_key!(key)])
+    end
+
+    def delete_item(table_name:, key:, condition_expression:, expression_attribute_values:)
+      token_key = string_key!(key)
+      @items.delete(token_key) if @items.dig(token_key, "task_token") == expression_attribute_values.fetch(":task_token")
+    end
+
+    private
+
+    def string_key!(attributes)
+      value = attributes.fetch("token_key")
+      return value if value.is_a?(String)
+
+      raise ValidationException, "Type mismatch for key token_key expected: S actual: #{value.class}"
+    end
+  end
+
+  class StepFunctionsRecorder
+    attr_reader :successes
+
+    def initialize
+      @successes = []
+    end
+
+    def send_task_success(task_token:, output:)
+      @successes << { task_token: task_token, output: JSON.parse(output) }
     end
   end
 
@@ -302,6 +359,8 @@ class SagaHandlerTest < Minitest::Test
     end
 
     assert_equal "RailsReservationTransient", error.error_name
+    # el runtime de Ruby reporta errorType "Function<#{error.class}>": la clase debe llamarse igual
+    assert_equal "RailsReservationTransient", error.class.name
     assert_equal [1], sleeps
   end
 
@@ -1081,6 +1140,92 @@ class SagaHandlerTest < Minitest::Test
     previous_env&.each { |key, value| value ? ENV[key] = value : ENV.delete(key) }
   end
 
+  def test_token_store_sends_simple_ruby_values_to_dynamodb
+    dynamo = StrictDynamo.new
+    store = EnergySharkSaga::DynamoTaskTokenStore.new(
+      client: dynamo, table_name: "energyshark-task-tokens", clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) }
+    )
+
+    store.save!(keys: ["accept-1", "swap-1"], task_token: "private-task-token", idempotency_key: "accept-1",
+                expires_at: "2026-11-29T20:00:00Z")
+
+    assert_equal %w[accept-1 swap-1], dynamo.puts.map { |item| item.fetch("token_key") }
+    dynamo.puts.each do |item|
+      assert_instance_of String, item.fetch("token_key")
+      assert_equal "private-task-token", item.fetch("task_token")
+      assert_equal "accept-1", item.fetch("idempotency_key")
+      assert_instance_of Integer, item.fetch("expires_at")
+      assert_equal Time.utc(2026, 11, 29, 21, 0, 0).to_i, item.fetch("expires_at")
+    end
+  end
+
+  def test_token_store_with_real_sdk_client_sends_token_key_as_string_attribute
+    require "aws-sdk-dynamodb"
+    client = Aws::DynamoDB::Client.new(region: "us-east-1", stub_responses: true,
+                                       credentials: Aws::Credentials.new("a", "b"))
+    store = EnergySharkSaga::DynamoTaskTokenStore.new(
+      client: client, table_name: "energyshark-task-tokens", clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) }
+    )
+
+    store.save!(keys: ["proposal-1"], task_token: "private-task-token", idempotency_key: "proposal-1")
+
+    body = JSON.parse(client.api_requests.first[:context].http_request.body.read)
+    assert_equal({ "S" => "proposal-1" }, body.dig("Item", "token_key"))
+    assert_equal({ "S" => "private-task-token" }, body.dig("Item", "task_token"))
+    assert_equal({ "N" => Time.utc(2026, 11, 29, 20, 0, 0).to_i.to_s }, body.dig("Item", "expires_at"))
+  end
+
+  # La Lambda guarda y el connector busca: ambos deben construir la misma token_key para el mismo evento.
+  def test_connector_finds_every_token_key_the_lambda_saves
+    proposed = Samples.message("swap-proposed")
+    settled = Samples.message("swap-settled")
+    cancelled = Samples.message("swap-cancelled")
+    rejected = Samples.message("swap-rejected")
+    expired = Samples.message("swap-expired")
+    base = { "bidIdpk" => "bid-1", "expiresAt" => "2026-11-29T20:00:00Z" }
+
+    cases = [
+      [:propose, base.merge("proposalIdpk" => proposed.dig("data", "idpk"), "offerId" => "TK3-cycle",
+                            "quantity" => 40, "amount" => 800), proposed],
+      [:propose, base.merge("proposalIdpk" => rejected.dig("data", "idpk"), "offerId" => "TK3-cycle",
+                            "quantity" => 40, "amount" => 800), rejected],
+      [:accept, base.merge("swapId" => settled.dig("data", "swapId"), "acceptIdpk" => "accept-1"), settled],
+      [:accept, base.merge("swapId" => "swap-x", "acceptIdpk" => rejected.dig("data", "idpk")), rejected],
+      [:cancel, base.merge("swapId" => cancelled.dig("data", "swapId"), "proposalIdpk" => "proposal-1"), cancelled],
+      [:notify_buyer, base.merge("bidMsgId" => "bid-message-1", "cycleId" => "cycle-1", "sellerCity" => "TK3",
+                                 "buyerCity" => "COR", "offerId" => "TK3-cycle-1", "quantity" => 40,
+                                 "pricePerEnergy" => 20, "amount" => 800,
+                                 "proposalEvent" => { "data" => { "swapId" => expired.dig("data", "swapId"),
+                                                                  "token" => "signed-token",
+                                                                  "expiresAt" => "2026-11-29T20:00:00Z" } }),
+       expired]
+    ]
+
+    cases.each do |task, input, wallet_event|
+      dynamo = StrictDynamo.new
+      step_functions = StepFunctionsRecorder.new
+      @handler = EnergySharkSaga::TaskHandler.new(
+        token_store: EnergySharkSaga::DynamoTaskTokenStore.new(
+          client: dynamo, table_name: "energyshark-task-tokens", clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) }
+        ),
+        callbacks: @callbacks,
+        wallet_factory: -> { @wallet },
+        broker_factory: -> { @broker },
+        token_verifier: @token_verifier,
+        clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) },
+        logger: ->(message) { @logs << message }
+      )
+      @handler.public_send(task, "input" => input, "taskToken" => "task-#{task}")
+
+      callback = SagaCallback.new(dynamodb: dynamo, step_functions: step_functions,
+                                  table_name: "energyshark-task-tokens", log: ->(_line) {},
+                                  clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) })
+      assert_equal :done, callback.call(wallet_event)
+      assert_equal ["task-#{task}"], step_functions.successes.map { |success| success[:task_token] },
+                   "#{task} + #{wallet_event['type']}: el connector no encontró la token_key"
+    end
+  end
+
   private
 
   def handler(token_verifier: @token_verifier)
@@ -1162,6 +1307,53 @@ class SagaDefinitionTest < Minitest::Test
     assert_equal "Falla", states.fetch("EvaluarCompensacion").fetch("Default")
     assert_includes states.fetch("Reservar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
     assert_includes states.fetch("Compensar").fetch("Retry").first.fetch("ErrorEquals"), "RailsReservationTransient"
+    assert_includes states.fetch("Reservar").fetch("Retry").first.fetch("ErrorEquals"),
+                    "Function<RailsReservationTransient>"
+    assert_includes states.fetch("Compensar").fetch("Retry").first.fetch("ErrorEquals"),
+                    "Function<RailsReservationTransient>"
+  end
+
+  # En una tarea síncrona (lambda:invoke) el error es la excepción lanzada, y el runtime de Ruby
+  # la reporta como "Function<Clase>" (aws_lambda_ric, lambda_errors.rb). El nombre corto solo llega
+  # por SendTaskFailure en las tareas callback.
+  def test_synchronous_tasks_match_errors_with_the_ruby_runtime_error_type
+    expected = {
+      "buyer" => { "Reconciliar" => %w[WalletPermanent Wallet429 WalletTransient] },
+      "seller" => {
+        "Reconciliar" => %w[WalletPermanent Wallet429 WalletTransient],
+        "Reservar" => %w[RailsReservationTransient],
+        "Compensar" => %w[RailsReservationTransient]
+      }
+    }
+
+    expected.each do |name, tasks|
+      definition = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/#{name}.asl.json")))
+      tasks.each do |task, errors|
+        state = definition.dig("States", task)
+        refute state["Resource"].end_with?("waitForTaskToken"), "#{name}.#{task} debería ser síncrona"
+        retriers = state.fetch("Retry")
+        errors.each do |error|
+          klass = Object.const_get(error)
+          assert_operator klass, :<, WalletRequestError, "#{error} debe ser una clase de nivel superior"
+          assert_equal error, klass.name
+          retrier = retriers.find { |candidate| candidate.fetch("ErrorEquals").include?(error) }
+          refute_nil retrier, "#{name}.#{task} no reintenta #{error}"
+          assert_includes retrier.fetch("ErrorEquals"), "Function<#{error}>",
+                          "#{name}.#{task}: #{error} y Function<#{error}> deben estar en el mismo retrier"
+        end
+      end
+    end
+  end
+
+  def test_reconcile_raises_classes_named_like_the_asl_errors
+    handler = EnergySharkSaga::TaskHandler.new(
+      token_store: nil, callbacks: nil,
+      wallet_factory: -> { raise Timeout::Error },
+      logger: ->(_message) {}
+    )
+
+    error = assert_raises(WalletTransient) { handler.reconcile("swapId" => "swap-1") }
+    assert_equal "WalletTransient", error.class.name
   end
 
   def test_every_callback_task_has_a_timeout_retry_and_catch

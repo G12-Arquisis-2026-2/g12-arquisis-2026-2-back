@@ -13,6 +13,10 @@ class StuckSwapsCleanupJob < ApplicationJob
     now = Time.current
     SwapIntention.pending.where("expires_at < ?", now).find_each do |intention|
       bid = bid_for(intention)
+      # El comprador no es el proponente: la wallet rechaza su cancel. Su intent lo cierran
+      # swap-settled/swap-expired o la reconciliación de la saga, no este job.
+      next if bid&.side == "buy"
+
       saga_start = saga_start_for(bid)
       next if (intention.swap_id.blank? || saga_start.present?) && !grace_elapsed?(intention, saga_start, now)
       next unless expire_pending_saga_start!(saga_start, now)
@@ -43,6 +47,16 @@ class StuckSwapsCleanupJob < ApplicationJob
       )
 
       intention.cancelled! if result&.success?
+    rescue KeyError, ArgumentError => error
+      # Un registro malo no debe frenar la limpieza del resto: el job corre cada minuto.
+      StructuredLogger.error(
+        "stuck_swap_cleanup_skipped",
+        cycle_id: intention.cycle_id,
+        swap_id: intention.swap_id,
+        idpk: intention.idpk,
+        error: error.class.name,
+        reason: error.message
+      )
     end
   end
 
