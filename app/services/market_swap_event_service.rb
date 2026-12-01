@@ -103,10 +103,12 @@ class MarketSwapEventService
     return true unless bid
 
     if bid.side == "sell"
-      release_seller_reservation(bid) # libera la reserva y deja el bid en "rejected"
-      # Al comprador ya le enviamos bid-accepted: si falló su accept, no corresponde bid-rejected
-      publish_bid_rejected(bid) unless counterparty_accept_failed
-      publish_offer_update(bid)
+      released = release_seller_reservation(bid) # libera la reserva y deja el bid en "rejected"
+      if released
+        # Al comprador ya le enviamos bid-accepted: si falló su accept, no corresponde bid-rejected
+        publish_bid_rejected(bid) unless counterparty_accept_failed
+        publish_offer_update(bid)
+      end
     else
       bid.update!(status: "rejected")
       MarketCycleJob.perform_later(bid.cycle_id)

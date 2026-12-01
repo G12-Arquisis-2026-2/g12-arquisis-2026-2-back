@@ -13,6 +13,33 @@ require "uri"
 require "bundler/setup" if File.directory?(File.join(__dir__, "vendor", "bundle"))
 require "jwt"
 
+class WalletRequestError < StandardError
+  attr_reader :error_name
+
+  def initialize(error_name, message)
+    @error_name = error_name
+    super(message)
+  end
+end
+
+class WalletPermanent < WalletRequestError
+  def initialize(message)
+    super("WalletPermanent", message)
+  end
+end
+
+class Wallet429 < WalletRequestError
+  def initialize(message)
+    super("Wallet429", message)
+  end
+end
+
+class WalletTransient < WalletRequestError
+  def initialize(message)
+    super("WalletTransient", message)
+  end
+end
+
 module EnergySharkSaga
   IDPK_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341".freeze
   CITY_CODE = /\A[A-Z0-9_-]{2,8}\z/
@@ -31,21 +58,10 @@ module EnergySharkSaga
   JWKS_READ_TIMEOUT_SECONDS = 3
 
   Response = Struct.new(:status, :body, :headers, keyword_init: true)
-
-  class WalletRequestError < StandardError
-    attr_reader :error_name
-
-    def initialize(error_name, message)
-      @error_name = error_name
-      super(message)
-    end
-  end
-
-  class Wallet429 < WalletRequestError
-    def initialize(message)
-      super("Wallet429", message)
-    end
-  end
+  WalletRequestError = ::WalletRequestError
+  WalletPermanent = ::WalletPermanent
+  Wallet429 = ::Wallet429
+  WalletTransient = ::WalletTransient
 
   class WalletGateway
     NETWORK_ERRORS = [
@@ -81,14 +97,14 @@ module EnergySharkSaga
         return response unless response.status == 429 && throttle_retries < MAX_THROTTLE_RETRIES
 
         delay = retry_after_seconds(response.headers["retry-after"])
-        raise WalletRequestError.new("Wallet429", "Retry-After excede el presupuesto de la tarea") if
+        raise Wallet429.new("Retry-After excede el presupuesto de la tarea") if
           delay > MAX_RETRY_AFTER_SECONDS
 
         @sleeper.call(delay)
         throttle_retries += 1
       end
     rescue *NETWORK_ERRORS => error
-      raise WalletRequestError.new("WalletTransient", error.class.name)
+      raise WalletTransient.new(error.class.name)
     end
 
     def get(path:)
@@ -125,7 +141,7 @@ module EnergySharkSaga
       rescue *NETWORK_ERRORS => error
         if retries < RECONCILE_MAX_RETRIES
           delay = RECONCILE_BACKOFF_SECONDS.fetch(retries)
-          raise WalletRequestError.new("WalletTransient", error.class.name) if
+          raise WalletTransient.new(error.class.name) if
             total_retry_delay + delay > MAX_RECONCILE_RETRY_DELAY_SECONDS
 
           @sleeper.call(delay)
@@ -134,7 +150,7 @@ module EnergySharkSaga
           next
         end
 
-        raise WalletRequestError.new("WalletTransient", error.class.name)
+        raise WalletTransient.new(error.class.name)
       end
     end
 
@@ -390,7 +406,7 @@ module EnergySharkSaga
     rescue WalletRequestError
       raise
     rescue *NETWORK_ERRORS => error
-      raise WalletRequestError.new("WalletTransient", "JWKS request failed: #{error.class.name}")
+      raise WalletTransient.new("JWKS request failed: #{error.class.name}")
     rescue StandardError => error
       raise WalletRequestError.new("JWKSUnavailable", "JWKS response could not be used: #{error.class.name}")
     end
@@ -402,8 +418,8 @@ module EnergySharkSaga
       http.read_timeout = JWKS_READ_TIMEOUT_SECONDS
       response = http.get(@jwks_uri.request_uri)
       unless response.is_a?(Net::HTTPSuccess)
-        error_name = response.code.to_i == 429 || response.code.to_i >= 500 ? "WalletTransient" : "WalletPermanent"
-        raise WalletRequestError.new(error_name, "JWKS request failed with HTTP #{response.code}")
+        error_class = response.code.to_i == 429 || response.code.to_i >= 500 ? WalletTransient : WalletPermanent
+        raise error_class.new("JWKS request failed with HTTP #{response.code}")
       end
 
       parsed = JSON.parse(response.body)
@@ -654,20 +670,37 @@ module EnergySharkSaga
     def reconcile(event)
       state = event
       data = saga_data(state)
-      swap_id = required(data, "swapId")
+      closure_event = state["closureEvent"].is_a?(Hash) ? state["closureEvent"] : {}
+      proposal_event = state["proposalEvent"].is_a?(Hash) ? state["proposalEvent"] : {}
+      swap_id = state["swapId"] ||
+                closure_event.dig("data", "swapId") ||
+                proposal_event.dig("data", "swapId") ||
+                proposal_event["swapId"] ||
+                state.dig("data", "swapId")
+      swap_id = required({ "swapId" => swap_id }, "swapId")
       response = Timeout.timeout(RECONCILE_TOTAL_TIMEOUT_SECONDS) do
         wallet = Timeout.timeout(RECONCILE_WALLET_FACTORY_TIMEOUT_SECONDS) { @wallet_factory.call }
         wallet.get(path: "/swaps/#{URI::DEFAULT_PARSER.escape(swap_id)}")
       end
       http_status = response.status.to_i
-      raise WalletRequestError.new("WalletPermanent", "Wallet GET returned HTTP 401") if http_status == 401
+      raise WalletPermanent.new("Wallet GET returned HTTP 401") if http_status == 401
 
       body = http_status.between?(200, 299) ? parse_body(response.body) : {}
       wallet_status = if http_status == 404
                         "not_found"
                       else
-                        body["status"] || body["state"] || http_status
+                        body["status"] || "unknown"
                       end
+      if wallet_status == "unknown"
+        @logger.call(JSON.generate(
+          level: "warn",
+          event: "saga.reconcile.unknown_status",
+          rawStatus: body["status"],
+          swapId: swap_id,
+          cycleId: data["cycleId"] || state["cycleId"],
+          idpk: correlation_idpk(data, state)
+        ))
+      end
       idpk = data["acceptIdpk"] || data["proposalIdpk"] || data["idpk"] || state["idpk"]
       emit_log("reconciliar", state, idpk, "reconciled", status: http_status)
       { "status" => wallet_status, "swapId" => swap_id, "httpStatus" => http_status }
@@ -675,7 +708,7 @@ module EnergySharkSaga
       state ||= event
       data ||= saga_data(state)
       emit_log("reconciliar", state, correlation_idpk(data, state), "request_failed", error: error.class.name)
-      raise WalletRequestError.new("WalletTransient", error.class.name)
+      raise WalletTransient.new(error.class.name)
     rescue WalletRequestError, KeyError, ArgumentError, TypeError => error
       state ||= event
       data ||= saga_data(state)

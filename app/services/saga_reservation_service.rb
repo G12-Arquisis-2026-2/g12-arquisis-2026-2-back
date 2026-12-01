@@ -28,7 +28,18 @@ class SagaReservationService
     MarketBid.transaction do
       bid = MarketBid.lock.find_by!(bid_idpk: bid_idpk)
       result = stored_result(bid, "compensate")
-      result ||= compensate_bid(bid)
+      unless result
+        reservation = stored_result(bid, "reserve")
+        result = if reservation
+                   compensate_bid(bid)
+                 else
+                   offer = lock_offer(bid)
+                   Result.new(
+                     http_status: 200,
+                     body: compensation_payload(offer, false, false, "not_reserved")
+                   )
+                 end
+      end
     end
     result
   end

@@ -151,6 +151,34 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     assert OutboxMessage.exists?(message_type: "bid-accepted")
   end
 
+  test "with the global saga flag unset, publishes bid-accepted directly" do
+    ENV.delete("SAGA_START_ENABLED")
+    ENV["SAGA_SELLER_ENABLED"] = "true"
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "TK3",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => @offer.offer_id,
+      "exp" => 1.minute.from_now.to_i
+    }
+
+    with_singleton_stub(WalletTokenValidator, :verify!, claims) do
+      MarketSwapEventService.call(
+        "type" => "swap-proposed",
+        "data" => {
+          "idpk" => @proposal_idpk,
+          "swapId" => "swap-1",
+          "expiresAt" => 1.minute.from_now.iso8601,
+          "token" => "signed-swap-token"
+        }
+      )
+    end
+
+    assert OutboxMessage.exists?(message_type: "bid-accepted")
+    assert_not OutboxMessage.exists?(message_type: "saga-start")
+  end
+
   test "logs and acknowledges a wallet proposal with claims that do not match the bid" do
     with_singleton_stub(WalletTokenValidator, :verify!, false) do
       assert MarketSwapEventService.call(
@@ -165,6 +193,27 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     end
 
     assert_equal "proposing", @bid.reload.status
+  end
+
+  test "does not publish another bid rejection for a late swap-rejected event" do
+    intention = SwapIntention.find_by!(idpk: @proposal_idpk)
+    @offer.update!(reserved_quantity: 0)
+
+    %w[rejected cancelled expired settled].each do |terminal_status|
+      @bid.update!(status: terminal_status)
+      intention.update!(status: terminal_status)
+      event = {
+        "type" => "swap-rejected",
+        "cycleId" => @cycle.cycle_id,
+        "data" => { "idpk" => @proposal_idpk, "swapId" => "swap-1" }
+      }
+
+      assert_no_difference -> { OutboxMessage.where(message_type: "bid-rejected").count } do
+        MarketSwapEventService.call(event)
+      end
+      assert_equal 0, @offer.reload.reserved_quantity
+      assert_equal terminal_status, @bid.reload.status
+    end
   end
 
   test "settlement consumes seller inventory and releases its reservation" do

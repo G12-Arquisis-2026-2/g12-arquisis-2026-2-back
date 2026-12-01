@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_30_000001) do
+ActiveRecord::Schema[8.1].define(version: 2026_11_30_201000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -52,6 +52,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_30_000001) do
     t.decimal "kwh_delta", precision: 20, scale: 2
     t.datetime "reconciliation_scheduled_at"
     t.datetime "reconciled_at"
+    t.jsonb "reconciliation_details", default: {}, null: false
     t.index ["cycle_id"], name: "index_cycles_on_cycle_id", unique: true
     t.index ["market_strategy_id"], name: "index_cycles_on_market_strategy_id"
     t.index ["report_msg_id"], name: "index_cycles_on_report_msg_id"

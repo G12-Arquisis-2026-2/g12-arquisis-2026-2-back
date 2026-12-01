@@ -116,6 +116,7 @@ class SellMarketBidJob < ApplicationJob
           bidMsgId: bid.bid_msg_id,
           buyerCity: bid.buyer_city,
           cycleId: bid.cycle_id,
+          sellerCity: ENV.fetch("CITY_ID", "TK3"),
           pricePerEnergy: bid.price_per_energy
         }
       )

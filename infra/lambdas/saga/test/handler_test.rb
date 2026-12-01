@@ -147,6 +147,14 @@ class SagaHandlerTest < Minitest::Test
     @handler = handler
   end
 
+  # Keep this vector synchronized with StuckSwapsCleanupJobTest and its namespace.
+  def test_stable_cancel_id_matches_cleanup_job_fixture
+    assert_equal(
+      "b525e3ac-636f-53b6-9f3f-8d6972f33ae3",
+      @handler.send(:stable_id, "cancel:proposal-stable-1:swap-after-grace")
+    )
+  end
+
   def test_propose_persists_the_task_token_before_calling_wallet_and_waits_for_the_event
     result = @handler.propose(
       "input" => {
@@ -455,6 +463,21 @@ class SagaHandlerTest < Minitest::Test
     previous ? ENV["WALLET_LATENCY_SECONDS"] = previous : ENV.delete("WALLET_LATENCY_SECONDS")
   end
 
+  def test_revisar_plazo_returns_ineligible_when_closes_at_is_too_close
+    previous = ENV["WALLET_LATENCY_SECONDS"]
+    ENV["WALLET_LATENCY_SECONDS"] = "5"
+    result = @handler.revisar_plazo(
+      "cycleId" => "cycle-1",
+      "swapId" => "swap-1",
+      "expiresAt" => "2026-11-29T19:01:00Z",
+      "closesAt" => "2026-11-29T19:00:04Z"
+    )
+
+    assert_equal({ "eligible" => false }, result)
+  ensure
+    previous ? ENV["WALLET_LATENCY_SECONDS"] = previous : ENV.delete("WALLET_LATENCY_SECONDS")
+  end
+
   def test_reconcile_gets_swap_and_returns_wallet_status_for_saga
     @wallet = Wallet.new(
       EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
@@ -477,6 +500,52 @@ class SagaHandlerTest < Minitest::Test
     assert_equal 200, result.fetch("httpStatus")
     assert_equal({ "status" => "settled", "swapId" => "swap-1", "httpStatus" => 200 }, result)
     assert_equal "accept-1", JSON.parse(@logs.last).fetch("idpk")
+  end
+
+  def test_reconcile_uses_proposal_event_swap_id_when_closure_event_is_absent
+    @wallet = Wallet.new(
+      EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
+      [],
+      get_response: EnergySharkSaga::Response.new(
+        status: 200, body: '{"status":"settled"}', headers: {}
+      )
+    )
+    @handler = handler
+
+    result = @handler.reconcile(
+      "cycleId" => "cycle-1",
+      "proposalEvent" => { "type" => "swap-proposed", "data" => { "swapId" => "swap-from-proposal" } }
+    )
+
+    assert_equal [{ path: "/swaps/swap-from-proposal" }], @wallet.get_calls
+    assert_equal "swap-from-proposal", result.fetch("swapId")
+  end
+
+  def test_reconcile_uses_unknown_when_wallet_response_has_no_status
+    @wallet = Wallet.new(
+      EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}),
+      [],
+      get_response: EnergySharkSaga::Response.new(
+        status: 200,
+        body: '{"id":"swap-1","state":"settled"}',
+        headers: {}
+      )
+    )
+    @handler = handler
+
+    result = @handler.reconcile(
+      "cycleId" => "cycle-1",
+      "data" => { "swapId" => "swap-1" }
+    )
+
+    assert_equal({ "status" => "unknown", "swapId" => "swap-1", "httpStatus" => 200 }, result)
+    warning = @logs.map { |log| JSON.parse(log) }
+                   .find { |record| record["event"] == "saga.reconcile.unknown_status" }
+    refute_nil warning
+    assert_equal "warn", warning.fetch("level")
+    assert_nil warning.fetch("rawStatus")
+    assert_equal "swap-1", warning.fetch("swapId")
+    assert_equal "cycle-1", warning.fetch("cycleId")
   end
 
   def test_reconcile_returns_not_found_for_wallet_404
@@ -510,8 +579,21 @@ class SagaHandlerTest < Minitest::Test
       @handler.reconcile("data" => { "swapId" => "swap-1" })
     end
 
+    assert_equal "WalletPermanent", error.class.name
     assert_equal "WalletPermanent", error.error_name
     assert_equal 1, @wallet.get_calls.length
+  end
+
+  def test_wallet_error_classes_have_simple_step_functions_error_types
+    {
+      WalletPermanent => "WalletPermanent",
+      Wallet429 => "Wallet429",
+      WalletTransient => "WalletTransient"
+    }.each do |error_class, error_type|
+      error = error_class.new("test failure")
+      assert_equal error_type, error.class.name
+      assert_equal error_type, error.error_name
+    end
   end
 
   def test_notify_saves_the_closure_token_before_publishing_the_accepted_swap
