@@ -94,6 +94,6 @@ Este incidente reexamina la decisión en la E3. El connector sigue siendo la ún
    - `exit(1)` queda solo para el canal de `city` cerrado por el broker (`broker_supervisor.rb:1-3`).
    - `connector/lib/broker_session.rb` agrupa una conexión con sus consumidores (`city` y `market`).
    - **Prueba local:** con el broker detenido 4 minutos, el connector no se reinició (`RestartCount` 0) y volvió a consumir solo.
-2. **Alertas (E3):** "Consumidor detenido" y "Outbox con atraso". Se dispararon en producción el 30 de noviembre al detener el connector. Hoy un corte así se ve en minutos, no en días. [COMPLETAR: hora de la caída y de cada alerta del 30 de noviembre]
+2. **Alertas (E3):** El 30 de noviembre, cerca de las 15:49, se detuvo el connector: el grupo recibió en minutos las alertas «Consumidor detenido» y «Outbox con atraso», y tras reiniciarlo el atraso volvió a 0. Un corte como el del 7 de noviembre hoy se detecta en minutos, no en días.
 3. **Memoria:** Se cambió la EC2 de t3.micro (1 GB) a t3.small (2 GB).
 

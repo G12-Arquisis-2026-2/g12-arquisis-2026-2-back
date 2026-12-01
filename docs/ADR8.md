@@ -88,7 +88,7 @@ Se opta por la Alternativa 1.
 | Medida | Meta | Resultado | Evidencia |
 | --- | --- | --- | --- |
 | Cero cambios sin mensaje | Ningún cambio de estado sin su mensaje | Cumple: escribir al outbox sin una transacción abierta lanza `NoTransactionError`; con rollback no quedan ni el cambio ni la fila | Tests del outbox y del feed |
-| Atraso a 0 en 60 s o menos | 60 s o menos tras la recuperación | Local: ~3 s tras reiniciar el connector, 21–28 s tras reiniciar el broker. Producción (30 nov): [COMPLETAR] s | `evidencia/outbox-lag-30-11.png` |
+| Atraso a 0 en 60 s o menos | 60 s o menos tras la recuperación | Local: ~3 s tras reiniciar el connector, 21–28 s tras reiniciar el broker. En producción (30 nov, ~15:49) se detuvo el connector, se dispararon las alertas «Outbox con atraso» y «Consumidor detenido», y el atraso volvió a 0 tras reiniciarlo. No registramos el tiempo exacto de esa recuperación, así que la meta se valida con las pruebas locales. | Pruebas locales del 26-27 nov; alertas recibidas por el grupo el 30 nov. |
 | Reporte dentro de la ventana | Sale si el nodo vuelve antes de `validUntil` | Sale si el connector vuelve hasta unos 9 s antes de `validUntil` (en las pruebas salió con 70,7 s y 16,2 s de margen); si vuelve a 3 s, ya no alcanza | Prueba local del 1 dic |
  
 El riesgo descrito en "Consecuencias" se confirmó, pero es más acotado de lo previsto: si solo cayó el connector, el reporte sale aunque vuelva a menos de 30 s de `validUntil`.
