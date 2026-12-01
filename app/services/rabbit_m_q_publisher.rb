@@ -56,6 +56,9 @@ class RabbitMQPublisher
       "data" => data
     }
     enqueue(message, SAGA_EXCHANGE, data["role"], nil)
+    # RF01: los dos roles; después del commit, así un rollback no deja una saga que nunca existió
+    MarketFeed.event("saga-started", cycle_id: data.dig("input", "cycleId"), swap_id: data.dig("input", "swapId"),
+                                     idpk: data["name"], role: data["role"])
     data["name"]
   end
 

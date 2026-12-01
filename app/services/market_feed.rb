@@ -52,6 +52,14 @@ module MarketFeed
     }
   end
 
+  # Eventos de la saga y de la wallet (saga-started, saga-failed, swap-settled, wallet-transfer):
+  # payload ya armado e ids explícitos. También después del commit y sin levantar errores.
+  def event(event_type, cycle_id:, swap_id: nil, idpk: nil, **payload)
+    later(event_type, cycle_id: cycle_id, idpk: idpk) do
+      [payload, { cycle_id: cycle_id, swap_id: swap_id, idpk: idpk }]
+    end
+  end
+
   # el bloque arma el payload (o [payload, ids]) cuando ya hubo commit, fuera de la transacción
   def later(event_type, cycle_id:, idpk:, &build)
     ActiveRecord.after_all_transactions_commit { deliver(event_type, cycle_id, idpk, build) }

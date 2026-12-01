@@ -66,8 +66,8 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
 | --- | --- | --- | --- |--- | --- | 
 | Wallet lenta | `SELECT percentile(duration, 95) FROM Span WHERE name LIKE '%wallet%' OR http.url LIKE '%wallet%'` | `above` (>) | 2.5 | 1 minute | Dashboard de observabilidad, logs estructurados del backend filtrando por `cycleId` y `swapId` |
 | Consumidor detenido | `SELECT count(*) OR 0 FROM Transaction WHERE name LIKE '%EventsController#create%' OR request.uri = '/events'` | `equals` (=)| 0 | 10 minutes | Estado del contenedor en EC2 y logs del contenedor, Pestaña **Auditoría (RF05)** en el frontend |
-| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM Metric WHERE metricName = 'ledger.delta'` | `above` (>)| 0 |  1 minute | Logs de reconciliación filtrando por `cycleId`,  consola de AWS Step Functions, pestaña **Auditoría (RF05)** en el frontend |
-| Saga atascada | `SELECT count(*) OR 0 FROM Log WHERE message LIKE '%saga%' OR message LIKE '%Step Functions%' OR message LIKE '%compensat%' AND level = 'ERROR'` | `above` (>)| 0 |  1 minute | Consola de **AWS Step Functions** , buscar la traza exacta en `StructuredLogger` |
+| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM LedgerDelta` | `above` (>)| 0 |  1 minute | Logs de reconciliación filtrando por `cycleId`,  consola de AWS Step Functions, pestaña **Auditoría (RF05)** en el frontend |
+| Saga atascada | `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn` (supuesto: nombres de la integración CloudWatch de New Relic, confirmar en el Data Explorer) | `above` (>)| 0 |  5 minutes (la integración consulta CloudWatch cada 5 min) | Consola de **AWS Step Functions** , buscar la traza exacta en `StructuredLogger` |
 | Outbox con atraso | `SELECT max(outbox_oldest_pending_age_seconds) OR 0 FROM OutboxLag` | `above` (>)| 30 |  1 minute | Tabla `outbox` en PostgreSQL, Logs del worker despachador del outbox y conectividad de red hacia el broker AMQP / AWS Step Functions |
 
 ## Configuración

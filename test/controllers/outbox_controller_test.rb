@@ -81,6 +81,20 @@ class OutboxControllerTest < ActionDispatch::IntegrationTest
     assert_nil record.sent_at
   end
 
+  test "a saga that could not be started publishes saga-failed once" do
+    ApplicationRecord.transaction do
+      RabbitMQPublisher.start_saga(role: :buyer, name: "accepted-idpk-9", input: { cycleId: "cycle-7", swapId: "swap-9" })
+    end
+    row = OutboxMessage.find_by!(message_type: "saga-start")
+
+    2.times { mark(row, { status: "failed", reason: "ExecutionAlreadyExists con otro input" }) }
+
+    failed = FeedEvent.where(event_type: "saga-failed").sole
+    assert_equal ["accepted-idpk-9", "cycle-7", "swap-9"], [failed.idpk, failed.cycle_id, failed.swap_id]
+    assert_equal({ "role" => "buyer", "stage" => "start", "reason" => "ExecutionAlreadyExists con otro input" },
+                 failed.payload)
+  end
+
   test "rejects an unknown status and leaves the message pending" do
     record = publish("negotiation-report")
 

@@ -40,6 +40,8 @@ class OutboxController < ApplicationController
     message = OutboxMessage.find_by(id: params[:id])
     return render json: { error: "not found" }, status: :not_found unless message
 
+    previous_status = message.status
+
     case params[:status]
     when "sent" then message.mark_sent!
     when "failed" then message.mark_failed!(params[:reason])
@@ -47,6 +49,8 @@ class OutboxController < ApplicationController
     end
 
     log_result(message)
+    saga_not_started(message) if message.message_type == "saga-start" && message.status == "failed" &&
+                                  previous_status != "failed"
     render json: { id: message.id, status: message.status }
   end
 
@@ -66,6 +70,13 @@ class OutboxController < ApplicationController
     StructuredLogger.warn("outbox_failed", **fields, reason: message.error)
   rescue StandardError
     nil
+  end
+
+  # RF01: StartExecution falló de forma permanente; la saga nunca existió. MarketFeed no levanta errores.
+  def saga_not_started(message)
+    data = message.payload["data"].to_h
+    MarketFeed.event("saga-failed", cycle_id: data.dig("input", "cycleId"), swap_id: data.dig("input", "swapId"),
+                                    idpk: data["name"], role: data["role"], reason: message.error, stage: "start")
   end
 
   def item(message)

@@ -53,7 +53,9 @@ module EnergySharkSaga
   CITY_CODE = /\A[A-Z0-9_-]{2,8}\z/
   TASK_TOKEN_TTL_SECONDS = 3600
   MAX_THROTTLE_RETRIES = 1
-  MAX_RETRY_AFTER_SECONDS = 840
+  # Espera máxima de un Retry-After dentro de la Lambda: lo que pase de esto lo espera Step Functions
+  # (Retry de Wallet429 en la máquina), que no cobra por el tiempo de espera.
+  MAX_RETRY_AFTER_SECONDS = 20
   MAX_RECONCILE_RETRY_AFTER_SECONDS = 4
   MAX_RECONCILE_RETRY_DELAY_SECONDS = 4
   RECONCILE_BACKOFF_SECONDS = [1].freeze
@@ -311,14 +313,22 @@ module EnergySharkSaga
       post("/internal/saga/reservations/compensate", bid_idpk, cycle_id, swap_id)
     end
 
+    # Rails encola bid-accepted en su outbox (G04): el connector lo publica al comprador.
+    def bid_accepted(bid_idpk:, cycle_id:, swap_id:, swap_token:, expires_at:, idpk:)
+      post("/internal/saga/bid-accepted", bid_idpk, cycle_id, swap_id,
+           "swapToken" => swap_token, "expiresAt" => expires_at, "idpk" => idpk)
+    end
+
     private
 
-    def post(path, bid_idpk, cycle_id, swap_id)
+    def post(path, bid_idpk, cycle_id, swap_id, extra = {})
       uri = URI.join("#{@base_url}/", path.delete_prefix("/"))
       request_body = JSON.generate(
-        "bidIdpk" => bid_idpk,
-        "cycleId" => cycle_id,
-        "swapId" => swap_id
+        {
+          "bidIdpk" => bid_idpk,
+          "cycleId" => cycle_id,
+          "swapId" => swap_id
+        }.merge(extra)
       )
       attempts = 0
 
@@ -476,45 +486,13 @@ module EnergySharkSaga
     end
   end
 
-  class ConfirmedBrokerPublisher
-    CONFIRM_TIMEOUT_SECONDS = 5
-
-    def initialize(url:, exchange:)
-      @url = url
-      @exchange = exchange
-    end
-
-    def publish(message:, routing_key:, city_id:)
-      require "bunny"
-      raise ArgumentError, "exchange RabbitMQ vacío" if @exchange.to_s.empty?
-
-      connection = Bunny.new(@url, verify_peer: true, tls_silence_warnings: true, heartbeat: 10).start
-      channel = connection.create_channel
-      channel.confirm_select
-      channel.basic_publish(
-        JSON.generate(message),
-        @exchange,
-        routing_key,
-        user_id: "city.#{city_id}",
-        content_type: "application/json",
-        persistent: true
-      )
-      confirmed = Timeout.timeout(CONFIRM_TIMEOUT_SECONDS) { channel.wait_for_confirms }
-      raise "RabbitMQ did not confirm the saga message" unless confirmed
-    ensure
-      channel&.close
-      connection&.close
-    end
-  end
-
   class TaskHandler
-    def initialize(token_store:, callbacks:, wallet_factory:, broker_factory: nil, token_verifier: nil,
+    def initialize(token_store:, callbacks:, wallet_factory:, token_verifier: nil,
                    reservation_client_factory: nil, reservation_enabled: false,
                    clock: -> { Time.now.utc }, logger: ->(message) { puts message })
       @token_store = token_store
       @callbacks = callbacks
       @wallet_factory = wallet_factory
-      @broker_factory = broker_factory
       @token_verifier = token_verifier
       @reservation_client_factory = reservation_client_factory
       @reservation_enabled = reservation_enabled
@@ -745,6 +723,10 @@ module EnergySharkSaga
       )
     end
 
+    # Guarda el task token de cierre ANTES de pedirle a Rails que encole bid-accepted: así un
+    # swap-settled rápido del comprador siempre encuentra la token_key (swapId).
+    # Rails arma el mensaje desde el bid (mismo código que el camino sin saga) y lo deja en el outbox
+    # (G04/ADR8); con el idpk estable, un reintento no encola un segundo bid-accepted.
     def notify_buyer(event)
       state, task_token = callback_input(event)
       data = workflow_data(state)
@@ -752,45 +734,37 @@ module EnergySharkSaga
       raise ArgumentError, "proposalEvent debe ser un objeto" unless proposal.is_a?(Hash)
 
       proposal = proposal.fetch("data", proposal)
-      city_id = required(data, "sellerCity", ENV.fetch("CITY_ID", "TK3"))
-      buyer_city = required(data, "buyerCity")
-      raise ArgumentError, "sellerCity inválida" unless city_id.match?(CITY_CODE)
-      raise ArgumentError, "buyerCity inválida" unless buyer_city.match?(CITY_CODE)
       swap_id = required(proposal, "swapId")
-      task_token_store(task_token, [swap_id, data["proposalIdpk"]], nil, proposal["expiresAt"])
-
       message_idpk = data["bidAcceptedIdpk"] || stable_id("bid-accepted:#{required(data, 'bidIdpk')}")
-      message = {
-        "msgId" => SecureRandom.uuid,
-        "idpk" => message_idpk,
-        "type" => "bid-accepted",
-        "timestamp" => @clock.call.utc.iso8601,
-        "cityId" => city_id,
-        "cycleId" => required(data, "cycleId"),
-        "data" => {
-          "target" => required(data, "bidMsgId"),
-          "offerId" => required(data, "offerId"),
-          "quantity" => integer(data, "quantity"),
-          "pricePerEnergy" => number(data, "pricePerEnergy"),
-          "amount" => number(data, "amount"),
-          "swapId" => swap_id,
-          "swapToken" => required(proposal, "token"),
-          "expiresAt" => required(proposal, "expiresAt")
-        }
-      }
-
-      begin
-        @broker_factory.call.publish(
-          message: message,
-          routing_key: "city.#{buyer_city}",
-          city_id: city_id
-        )
-      rescue StandardError => error
-        emit_log("avisar", state, message_idpk, "publish_failed", error: error.class.name)
-        raise
+      unless @reservation_enabled
+        emit_log("avisar", state, message_idpk, "disabled")
+        raise SagaReservationDisabled, "SAGA_RESERVATION_ENABLED está apagado"
       end
-      emit_log("avisar", state, message_idpk, "published")
+
+      task_token_store(task_token, [swap_id, data["proposalIdpk"]], nil, proposal["expiresAt"])
+      response = @reservation_client_factory.call.bid_accepted(
+        bid_idpk: required(data, "bidIdpk"),
+        cycle_id: required(data, "cycleId"),
+        swap_id: swap_id,
+        swap_token: required(proposal, "token"),
+        expires_at: required(proposal, "expiresAt"),
+        idpk: message_idpk
+      )
+      body = parse_body(response.body)
+      unless response.status.to_i.between?(200, 299) && body["enqueued"] == true
+        # 4xx: el bid ya no está "proposed" (o el token no pasó en Rails). No se reintenta: Catch → Cancelar.
+        raise WalletRequestError.new("RailsBidAcceptedRejected",
+                                     "Rails respondió HTTP #{response.status} (#{body['reason']})")
+      end
+
+      emit_log("avisar", state, message_idpk, "enqueued")
       { "waitingFor" => swap_id, "idpk" => message_idpk }
+    rescue SagaReservationDisabled
+      raise
+    rescue StandardError => error
+      emit_log("avisar", state || {}, message_idpk, "request_failed",
+               error: error.respond_to?(:error_name) ? error.error_name : error.class.name)
+      raise
     end
 
     private
@@ -996,16 +970,6 @@ module EnergySharkSaga
           # SecretString may also contain the raw API key.
         end
         WalletGateway.new(base_url: ENV.fetch("WALLET_URL"), api_key: api_key)
-      },
-      broker_factory: lambda {
-        raw = secret_reader.fetch(ENV.fetch("BROKER_SECRET_ID"))
-        config = JSON.parse(raw)
-        raise ArgumentError, "El secreto del broker debe contener un objeto JSON" unless config.is_a?(Hash)
-
-        ConfirmedBrokerPublisher.new(
-          url: config.fetch("url"),
-          exchange: ENV.fetch("RABBITMQ_EXCHANGE", config.fetch("exchange", ""))
-        )
       }
     )
   end

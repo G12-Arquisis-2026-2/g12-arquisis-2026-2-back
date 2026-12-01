@@ -9,7 +9,7 @@ variable "city_id" {
 }
 
 variable "rabbitmq_exchange" {
-  description = "Exchange AMQP para mensajes dirigidos a otras ciudades."
+  description = "Sin uso desde la E3 (avisar publica por el outbox de Rails). Se mantiene para no romper tfvars existentes."
   type        = string
   default     = "energy.x"
 }
@@ -42,4 +42,10 @@ variable "rails_security_group_id" {
   description = "Security Group del EC2 Rails; se agrega ingress TCP/8080 desde los SG de saga."
   type        = string
   default     = ""
+}
+
+variable "saga_reservation_route_table_ids" {
+  description = "Tablas de rutas de las subnets de la saga, para el endpoint gateway de DynamoDB (Lambda avisar)."
+  type        = list(string)
+  default     = []
 }

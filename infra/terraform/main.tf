@@ -70,9 +70,11 @@ resource "aws_secretsmanager_secret" "wallet_api_key" {
   description = "API key de la wallet de la central"
 }
 
+# Ya no lo usa ninguna Lambda: avisar encola bid-accepted en el outbox de Rails (G04/ADR8).
+# Se deja para no borrar un secreto existente el día de la entrega; se puede eliminar después.
 resource "aws_secretsmanager_secret" "broker" {
   name        = "${local.prefix}/broker"
-  description = "Credenciales del broker del curso para publicar desde las Lambdas (JSON)"
+  description = "Sin uso desde la E3 (avisar publica por el outbox). Pendiente de eliminar."
 }
 
 resource "aws_secretsmanager_secret" "saga_reservation" {
@@ -106,11 +108,10 @@ resource "aws_iam_role_policy_attachment" "saga_lambda_logs" {
 
 data "aws_iam_policy_document" "saga_lambda" {
   statement {
-    sid       = "LeerSecretos"
-    actions   = ["secretsmanager:GetSecretValue"]
+    sid     = "LeerSecretos"
+    actions = ["secretsmanager:GetSecretValue"]
     resources = [
       aws_secretsmanager_secret.wallet_api_key.arn,
-      aws_secretsmanager_secret.broker.arn,
       aws_secretsmanager_secret.saga_reservation.arn,
     ]
   }
@@ -242,8 +243,8 @@ resource "aws_iam_role_policy" "ec2_saga" {
 # ---------------------------------------------------------------------------
 data "aws_iam_policy_document" "devs_pass_roles" {
   statement {
-    sid       = "UsarRolesDeLaSaga"
-    actions   = ["iam:PassRole", "iam:GetRole"]
+    sid     = "UsarRolesDeLaSaga"
+    actions = ["iam:PassRole", "iam:GetRole"]
     resources = [
       aws_iam_role.saga_lambda.arn,
       aws_iam_role.saga_sfn.arn,
@@ -309,7 +310,7 @@ resource "aws_budgets_budget" "serverless" {
 
   cost_filter {
     name   = "Service"
-    values = ["AWS Step Functions", "AWS Lambda", "Amazon DynamoDB", "AWS Secrets Manager"]
+    values = ["AWS Step Functions", "AWS Lambda", "Amazon DynamoDB", "AWS Secrets Manager", "Amazon Virtual Private Cloud"]
   }
 
   notification {

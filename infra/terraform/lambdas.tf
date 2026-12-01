@@ -1,16 +1,18 @@
 locals {
   saga_lambda_handlers = {
-    reservar        = "reservar"
-    proponer        = "proponer"
-    avisar          = "avisar"
-    cancelar        = "cancelar"
-    compensar       = "compensar"
-    reconciliar     = "reconciliar"
-    verificar       = "verificar"
-    revisar-plazo   = "revisar_plazo"
-    aceptar         = "aceptar"
+    reservar      = "reservar"
+    proponer      = "proponer"
+    avisar        = "avisar"
+    cancelar      = "cancelar"
+    compensar     = "compensar"
+    reconciliar   = "reconciliar"
+    verificar     = "verificar"
+    revisar-plazo = "revisar_plazo"
+    aceptar       = "aceptar"
   }
   saga_lambda_package = "${path.module}/../lambdas/saga/dist/saga.zip"
+  # Llaman al endpoint interno de Rails (8080): corren en la VPC cuando la reserva está habilitada.
+  saga_vpc_lambdas = ["reservar", "compensar", "avisar"]
 }
 
 resource "aws_lambda_function" "saga_task" {
@@ -31,19 +33,17 @@ resource "aws_lambda_function" "saga_task" {
     variables = {
       WALLET_URL                 = var.wallet_url
       WALLET_API_KEY_SECRET_ID   = aws_secretsmanager_secret.wallet_api_key.arn
-      BROKER_SECRET_ID           = aws_secretsmanager_secret.broker.arn
       SAGA_RESERVATION_SECRET_ID = aws_secretsmanager_secret.saga_reservation.arn
       RAILS_INTERNAL_URL         = var.rails_internal_url
       SAGA_RESERVATION_ENABLED   = tostring(var.saga_reservation_enabled)
       TASK_TOKENS_TABLE          = aws_dynamodb_table.task_tokens.name
       TASK_TOKEN_TTL_SECONDS     = "3600"
       CITY_ID                    = var.city_id
-      RABBITMQ_EXCHANGE          = var.rabbitmq_exchange
     }
   }
 
   dynamic "vpc_config" {
-    for_each = var.saga_reservation_enabled && contains(["reservar", "compensar"], each.key) ? [true] : []
+    for_each = var.saga_reservation_enabled && contains(local.saga_vpc_lambdas, each.key) ? [true] : []
 
     content {
       subnet_ids         = var.saga_reservation_subnet_ids
@@ -57,9 +57,10 @@ resource "aws_lambda_function" "saga_task" {
         trimspace(var.rails_internal_url) != "" &&
         length(var.saga_reservation_subnet_ids) > 0 &&
         length(var.saga_reservation_security_group_ids) > 0 &&
+        length(var.saga_reservation_route_table_ids) > 0 &&
         trimspace(var.rails_security_group_id) != ""
       )
-      error_message = "Para habilitar reservas, configura URL privada, subnets, SG de Lambda y SG de Rails."
+      error_message = "Para habilitar reservas, configura URL privada, subnets, tablas de rutas, SG de Lambda y SG de Rails."
     }
   }
 
@@ -68,6 +69,8 @@ resource "aws_lambda_function" "saga_task" {
     aws_iam_role_policy_attachment.saga_lambda_logs,
     aws_iam_role_policy_attachment.saga_lambda_vpc,
     aws_vpc_security_group_ingress_rule.saga_reservation,
+    aws_vpc_endpoint.secretsmanager,
+    aws_vpc_endpoint.dynamodb,
     aws_cloudwatch_log_group.saga_lambda,
   ]
 }

@@ -15,17 +15,15 @@ Las funciones leen la tabla `energyshark-task-tokens`, con clave primaria `token
 
 Las Lambdas emiten logs JSON `saga.task` correlacionables por `cycleId`, `swapId` e `idpk`. Los task tokens, API keys y tokens de swap no se incluyen en esos registros.
 
-La respuesta 202 deja el callback pendiente; 200 completa el token con el JSON de la wallet. Los 429 se reintentan dentro de la tarea respetando `Retry-After`; las fallas transitorias restantes se propagan para que Step Functions aplique el backoff. Los errores `IDEMPOTENCY_MISMATCH`, 401 y 404 no se reintentan.
+La respuesta 202 deja el callback pendiente; 200 completa el token con el JSON de la wallet. Los 429 se reintentan dentro de la tarea respetando `Retry-After` hasta 20 s (si piden más, la máquina espera con su Retry de `Wallet429`); las fallas transitorias restantes se propagan para que Step Functions aplique el backoff. Los errores `IDEMPOTENCY_MISMATCH`, 401 y 404 no se reintentan.
 
 ### Configuración
 
 - `WALLET_URL`: URL base de la wallet, terminada en `/v1`.
 - `WALLET_API_KEY_SECRET_ID`: ARN del secreto con la API key (texto plano o JSON con `api_key`).
-- `BROKER_SECRET_ID`: ARN de un secreto JSON con `url` y `exchange` para RabbitMQ.
-- `RABBITMQ_EXCHANGE`: exchange AMQP explícito; por defecto usa `exchange` del secreto si no se configura.
+- `RAILS_INTERNAL_URL`, `SAGA_RESERVATION_SECRET_ID` y `SAGA_RESERVATION_ENABLED`: endpoint interno de Rails (listener 8080). Lo usan reservar, compensar y avisar; avisar ya no publica al broker: Rails encola `bid-accepted` en el outbox (G04).
 - `TASK_TOKENS_TABLE`: nombre de la tabla DynamoDB.
 - `TASK_TOKEN_TTL_SECONDS`: retención mínima de los registros de espera; los timeouts de Step Functions siguen siendo el límite efectivo.
-- `CITY_ID`: ciudad que publica `bid-accepted`.
-- `CITY_ID`: obligatorio; código de la ciudad usado por la publicación desde la Lambda. No tiene fallback en Terraform.
+- `CITY_ID`: obligatorio; código de la ciudad. No tiene fallback en Terraform.
 
 Los inputs deben incluir los identificadores y datos que el flujo necesita. La tarea de reservar devuelve `proposalIdpk` y los datos del bid; verificar devuelve `acceptIdpk`. Las claves se guardan antes de las escrituras a la wallet y los task tokens nunca se escriben en logs.

@@ -122,7 +122,8 @@
           "ErrorEquals": ["Wallet429"],
           "IntervalSeconds": 30,
           "BackoffRate": 2,
-          "MaxAttempts": 2
+          "MaxAttempts": 3,
+          "MaxDelaySeconds": 120
         }
       ],
       "Catch": [
@@ -258,6 +259,11 @@
         {
           "Variable": "$.reconciliation.result.status",
           "StringEquals": "not_found",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "proposed",
           "Next": "Rechazado"
         }
       ],

@@ -76,27 +76,21 @@ class SagaHandlerTest < Minitest::Test
     end
   end
 
-  class Broker
-    attr_reader :calls
-
-    def initialize(events = [])
-      @calls = []
-      @events = events
-    end
-
-    def publish(**arguments)
-      @events << :broker_published
-      @calls << arguments
-    end
-  end
-
   class ReservationClient
     attr_reader :calls
 
-    def initialize(reserve_response: nil, compensate_response: nil)
+    def initialize(reserve_response: nil, compensate_response: nil, bid_accepted_response: nil, events: [])
       @reserve_response = reserve_response
       @compensate_response = compensate_response
+      @bid_accepted_response = bid_accepted_response
+      @events = events
       @calls = []
+    end
+
+    def bid_accepted(**arguments)
+      @events << :rails_enqueued
+      @calls << [:bid_accepted, arguments]
+      @bid_accepted_response
     end
 
     def reserve(**arguments)
@@ -199,7 +193,10 @@ class SagaHandlerTest < Minitest::Test
     @tokens = TokenStore.new(@events)
     @callbacks = Callback.new
     @wallet = Wallet.new(EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}), @events)
-    @broker = Broker.new(@events)
+    @rails = ReservationClient.new(
+      bid_accepted_response: EnergySharkSaga::Response.new(status: 200, body: '{"enqueued":true}', headers: {}),
+      events: @events
+    )
     @token_verifier = TokenVerifier.new
     @handler = handler
   end
@@ -655,41 +652,51 @@ class SagaHandlerTest < Minitest::Test
     end
   end
 
-  def test_notify_saves_the_closure_token_before_publishing_the_accepted_swap
-    event = {
+  def notify_event
+    {
       "input" => {
         "bidIdpk" => "bid-1",
-        "bidMsgId" => "bid-message-1",
         "cycleId" => "cycle-1",
-        "sellerCity" => "TK3",
-        "buyerCity" => "COR",
-        "offerId" => "TK3-cycle-1",
-        "quantity" => 40,
-        "pricePerEnergy" => 20,
-        "amount" => 800,
+        "proposalIdpk" => "proposal-1",
         "proposalEvent" => {
           "type" => "swap-proposed",
-          "data" => {
-            "swapId" => "swap-1",
-            "token" => "signed-token",
-            "expiresAt" => "2026-11-29T20:00:00Z"
-          }
+          "data" => { "swapId" => "swap-1", "token" => "signed-token", "expiresAt" => "2026-11-29T20:00:00Z" }
         }
-      }
+      },
+      "taskToken" => "private-task-token"
     }
+  end
 
-    event["taskToken"] = "private-task-token"
-    @handler.notify_buyer(event)
-    @handler.notify_buyer(event)
+  # G04: avisar ya no publica al broker; guarda el token y le pide a Rails que encole bid-accepted
+  # en el outbox, siempre con el mismo idpk (un reintento no encola dos veces).
+  def test_notify_saves_the_closure_token_before_asking_rails_to_enqueue_bid_accepted
+    2.times { @handler.notify_buyer(notify_event) }
 
-    first, second = @broker.calls.map { |call| call[:message] }
-    assert_equal %i[token_saved broker_published token_saved broker_published], @events
-    assert_equal "bid-accepted", first["type"]
-    assert_equal first["idpk"], second["idpk"]
-    refute_equal first["msgId"], second["msgId"]
-    assert_equal "city.COR", @broker.calls.first[:routing_key]
-    assert_equal "signed-token", first.dig("data", "swapToken")
-    assert_equal "bid-message-1", first.dig("data", "target")
+    assert_equal %i[token_saved rails_enqueued token_saved rails_enqueued], @events
+    assert_equal %w[swap-1 proposal-1], @tokens.calls.first[:keys]
+    first, second = @rails.calls.map(&:last)
+    assert_equal({ bid_idpk: "bid-1", cycle_id: "cycle-1", swap_id: "swap-1", swap_token: "signed-token",
+                   expires_at: "2026-11-29T20:00:00Z", idpk: first[:idpk] }, first)
+    assert_equal first[:idpk], second[:idpk]
+    assert_equal @handler.send(:stable_id, "bid-accepted:bid-1"), first[:idpk]
+    refute(@logs.any? { |line| line.include?("signed-token") || line.include?("private-task-token") })
+  end
+
+  def test_notify_turns_a_rails_conflict_into_a_non_transient_error
+    @rails = ReservationClient.new(
+      bid_accepted_response: EnergySharkSaga::Response.new(status: 409, body: '{"enqueued":false,"reason":"BID_NOT_PROPOSED"}', headers: {})
+    )
+
+    error = assert_raises(WalletRequestError) { handler.notify_buyer(notify_event) }
+    assert_equal "RailsBidAcceptedRejected", error.error_name
+  end
+
+  def test_notify_lets_a_transient_rails_error_reach_step_functions_with_its_class_name
+    @rails = Object.new
+    @rails.define_singleton_method(:bid_accepted) { |**| raise RailsReservationTransient, "HTTP 503" }
+
+    error = assert_raises(RailsReservationTransient) { handler.notify_buyer(notify_event) }
+    assert_equal "RailsReservationTransient", error.class.name
   end
 
   def test_retry_after_is_honored_and_the_same_idempotency_key_is_reused
@@ -726,6 +733,38 @@ class SagaHandlerTest < Minitest::Test
 
     assert_equal [3.0], sleeps
     assert_equal ["same-key", "same-key"], gateway.keys
+  end
+
+  # Un Retry-After largo no se espera dentro de la Lambda: Wallet429 y la máquina reintenta (P2).
+  def test_post_retry_after_above_twenty_seconds_is_left_to_step_functions
+    sleeps = []
+    gateway = Class.new(EnergySharkSaga::WalletGateway) do
+      private
+
+      def perform_post(*)
+        EnergySharkSaga::Response.new(status: 429, body: "{}", headers: { "retry-after" => "21" })
+      end
+    end.new(base_url: "https://wallet.example", api_key: "test-key", sleeper: ->(seconds) { sleeps << seconds })
+
+    assert_raises(Wallet429) { gateway.post(path: "/swaps", payload: {}, idempotency_key: "same-key") }
+    assert_empty sleeps
+    assert_equal 20, EnergySharkSaga::MAX_RETRY_AFTER_SECONDS
+  end
+
+  def test_callback_tasks_retry_wallet_429_with_a_bounded_wait
+    %w[seller buyer].each do |name|
+      definition = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/#{name}.asl.json")))
+      definition.fetch("States").each do |state_name, state|
+        next unless state["Resource"].to_s.end_with?("waitForTaskToken")
+
+        retrier = state.fetch("Retry").find { |candidate| candidate.fetch("ErrorEquals").include?("Wallet429") }
+        next unless retrier
+
+        assert_operator retrier.fetch("IntervalSeconds"), :>=, EnergySharkSaga::MAX_RETRY_AFTER_SECONDS, state_name
+        assert_operator retrier.fetch("MaxAttempts"), :<=, 3, state_name
+        assert_operator retrier.fetch("MaxDelaySeconds"), :<=, 120, state_name
+      end
+    end
   end
 
   def test_wallet_get_honors_retry_after_and_preserves_response_status
@@ -1210,7 +1249,8 @@ class SagaHandlerTest < Minitest::Test
         ),
         callbacks: @callbacks,
         wallet_factory: -> { @wallet },
-        broker_factory: -> { @broker },
+        reservation_enabled: true,
+        reservation_client_factory: -> { @rails },
         token_verifier: @token_verifier,
         clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) },
         logger: ->(message) { @logs << message }
@@ -1233,8 +1273,9 @@ class SagaHandlerTest < Minitest::Test
       token_store: @tokens,
       callbacks: @callbacks,
       wallet_factory: -> { @wallet },
-      broker_factory: -> { @broker },
       token_verifier: token_verifier,
+      reservation_enabled: true,
+      reservation_client_factory: -> { @rails },
       clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) },
       logger: ->(message) { @logs << message }
     )
@@ -1245,7 +1286,6 @@ class SagaHandlerTest < Minitest::Test
       token_store: @tokens,
       callbacks: @callbacks,
       wallet_factory: -> { @wallet },
-      broker_factory: -> { @broker },
       token_verifier: @token_verifier,
       reservation_enabled: enabled,
       reservation_client_factory: -> { client },
@@ -1261,9 +1301,13 @@ class SagaDefinitionTest < Minitest::Test
     seller = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/seller.asl.json")))
     buyer = JSON.parse(File.read(File.join(__dir__, "../../../step-functions/buyer.asl.json")))
 
+    proposal_choices = seller.dig("States", "EvaluarPropuesta", "Choices")
+    # un 200 de clave conocida no trae type: se reconcilia, igual que en el comprador
+    assert_equal({ "Not" => { "Variable" => "$.proposalEvent.type", "IsPresent" => true }, "Next" => "Reconciliar" },
+                 proposal_choices.first)
     assert_equal [
       ["$.proposalEvent.type", "swap-proposed", "AvisarYEsperarCierre"]
-    ], seller.dig("States", "EvaluarPropuesta", "Choices").map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
+    ], proposal_choices.drop(1).map { |choice| [choice["Variable"], choice["StringEquals"], choice["Next"]] }
     assert_equal [
       ["$.closureEvent.type", "swap-settled", "Reconciliar"],
       ["$.closureEvent.type", "swap-cancelled", "Compensar"],
@@ -1377,5 +1421,65 @@ class SagaDefinitionTest < Minitest::Test
         refute_empty state.fetch("Catch")
       end
     end
+  end
+end
+
+# Contrato Rails -> Lambdas: con solo los campos del fixture (los que arma Rails en start_saga), cada
+# handler de su máquina corre sin faltarle nada. El lado Rails está en test/services/saga_input_contract_test.rb.
+class SagaInputContractTest < Minitest::Test
+  FIXTURE = JSON.parse(File.read(File.join(__dir__, "fixtures/rails_saga_inputs.json")))
+  Fakes = SagaHandlerTest
+
+  def setup
+    @wallet = Fakes::Wallet.new(EnergySharkSaga::Response.new(status: 202, body: "{}", headers: {}))
+    @token_verifier = Fakes::TokenVerifier.new
+    @rails = nil
+  end
+
+  def handler
+    EnergySharkSaga::TaskHandler.new(
+      token_store: Fakes::TokenStore.new, callbacks: Fakes::Callback.new, wallet_factory: -> { @wallet },
+      token_verifier: @token_verifier, reservation_enabled: true, reservation_client_factory: -> { @rails },
+      clock: -> { Time.utc(2026, 11, 29, 19, 0, 0) }, logger: ->(_message) {}
+    )
+  end
+
+  def test_seller_handlers_run_with_the_rails_seller_input
+    input = FIXTURE.fetch("seller")
+    reservation = { "reserved" => true, "proposalIdpk" => "proposal-1" }
+    @rails = Fakes::ReservationClient.new(
+      reserve_response: EnergySharkSaga::Response.new(status: 200, body: JSON.generate(reservation), headers: {}),
+      compensate_response: EnergySharkSaga::Response.new(
+        status: 200, body: '{"compensated":true,"released":true,"remaining":0}', headers: {}
+      ),
+      bid_accepted_response: EnergySharkSaga::Response.new(status: 200, body: '{"enqueued":true}', headers: {})
+    )
+    seller = handler
+
+    assert_equal reservation, seller.reserve(input)
+    state = input.merge("reservation" => { "result" => reservation })
+    seller.propose("input" => state, "taskToken" => "t1")
+    assert_equal({ give: { asset: "KWH", amount: 5 }, take: { asset: "CR", amount: 10.0 },
+                   memo: "TK3-cycle-1", expiresAt: "2026-11-29T19:01:00Z" }, @wallet.calls.last[:payload])
+    proposal = { "type" => "swap-proposed",
+                 "data" => { "swapId" => "swap-1", "token" => "jwt", "expiresAt" => "2026-11-29T19:01:00Z" } }
+    seller.notify_buyer("input" => state.merge("proposalEvent" => proposal), "taskToken" => "t2")
+    seller.cancel("input" => state.merge("proposalEvent" => proposal), "taskToken" => "t3")
+    assert_equal true, seller.compensate(state)["compensated"]
+    assert_equal [%w[bid-1 cycle-1]], @rails.calls.map { |_name, args| args.values_at(:bid_idpk, :cycle_id) }.uniq
+  end
+
+  def test_buyer_handlers_run_with_the_rails_buyer_input
+    input = FIXTURE.fetch("buyer")
+    buyer = handler
+
+    verification = buyer.verify(input)
+    assert_equal({ "valid" => true, "acceptIdpk" => "accept-1" }, verification)
+    assert_equal({ token: "signed-token", swap_id: "swap-1", seller_city: "HGW", offer_id: "HGW-cycle-1",
+                   quantity: 5, amount: 10.0 }, @token_verifier.calls.first)
+    state = input.merge("verification" => { "result" => verification })
+    assert_equal({ "eligible" => true }, buyer.revisar_plazo(state))
+    buyer.accept("input" => state, "taskToken" => "t1")
+    assert_equal ["/swaps/swap-1/accept", "accept-1"], @wallet.calls.last.values_at(:path, :idempotency_key)
   end
 end

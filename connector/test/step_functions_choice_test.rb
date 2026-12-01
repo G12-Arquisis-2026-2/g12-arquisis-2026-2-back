@@ -61,7 +61,8 @@ class StepFunctionsChoiceTest < Minitest::Test
       file: 'buyer.asl.json',
       expected: {
         'settled' => 'Liquidado',
-        'proposed' => 'Falla',
+        # la wallet nunca aceptó: resultado normal, no falla (no debe disparar la alerta de sagas fallidas)
+        'proposed' => 'Rechazado',
         'cancelled' => 'Rechazado',
         'expired' => 'Rechazado',
         'rejected' => 'Rechazado',
@@ -125,6 +126,15 @@ class StepFunctionsChoiceTest < Minitest::Test
   def test_buyer_sync_wallet_body_without_type_goes_to_reconcile
     state = load_asl('buyer.asl.json').fetch('States').fetch('EvaluarAceptacion')
     envelope = { 'acceptEvent' => { 'swapId' => 'swap-1', 'status' => 'settled' } }
+
+    assert_equal 'Reconciliar', evaluate_choice(state, envelope)
+  end
+
+  # mismo caso en el vendedor: un 200 de clave conocida en POST /swaps no trae type y no debe compensar
+  # un swap que existe; Reconciliar le pregunta el estado a la wallet
+  def test_seller_sync_wallet_body_without_type_goes_to_reconcile
+    state = load_asl('seller.asl.json').fetch('States').fetch('EvaluarPropuesta')
+    envelope = { 'proposalEvent' => { 'swapId' => 'swap-1', 'status' => 'proposed' } }
 
     assert_equal 'Reconciliar', evaluate_choice(state, envelope)
   end

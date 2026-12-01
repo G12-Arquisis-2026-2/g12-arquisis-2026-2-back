@@ -83,7 +83,8 @@ class CycleReconciliationJob < ApplicationJob
 
     deltas.each do |asset, delta|
       NewRelic::Agent.record_custom_event(
-        "Metric",
+        # "Metric" es un tipo reservado de New Relic: con ese nombre el evento se descarta
+        "LedgerDelta",
         { metricName: "ledger.delta", delta: delta.to_f, cycleId: cycle_id, asset: asset }
       )
     end

@@ -10,7 +10,6 @@ class SagaReservationService
       bid = MarketBid.lock.find_by!(bid_idpk: bid_idpk)
       result = stored_result(bid, "reserve")
       unless result
-        publish_feed_after_commit("saga-started", bid, bid.bid_idpk, stage: "reserve")
         result = if bid.status == "pending"
                    reserve_pending_bid(bid)
                  elsif bid.status == "proposing"
@@ -44,6 +43,32 @@ class SagaReservationService
     result
   end
 
+  # Lambda avisar (saga del vendedor): encola bid-accepted en el outbox, en la misma transacción.
+  # Solo si el bid sigue "proposed" con ese swap (Rails ya procesó swap-proposed y validó el token).
+  # Idempotente por idpk: si la Lambda reintenta, no se encola un segundo bid-accepted.
+  def self.enqueue_bid_accepted!(bid_idpk:, swap_id:, swap_token:, expires_at:, idpk:)
+    result = nil
+    MarketBid.transaction do
+      bid = MarketBid.lock.find_by!(bid_idpk: bid_idpk)
+      if OutboxMessage.exists?(message_type: "bid-accepted", idpk: idpk)
+        result = Result.new(http_status: 200, body: { "enqueued" => true, "duplicate" => true, "idpk" => idpk })
+        next
+      end
+      unless bid.side == "sell" && bid.status == "proposed" && bid.swap_id == swap_id
+        log_after_commit(:warn, "saga_bid_accepted_conflict", bid, idpk, status: bid.status)
+        result = Result.new(http_status: 409, body: { "enqueued" => false, "reason" => "BID_NOT_PROPOSED",
+                                                      "status" => bid.status })
+        next
+      end
+
+      MarketSwapEventService.enqueue_bid_accepted(bid, swap_token, Time.iso8601(expires_at), idpk: idpk)
+      MarketFeed.bid_accepted(bid)
+      log_after_commit(:info, "saga_bid_accepted_enqueued", bid, idpk)
+      result = Result.new(http_status: 200, body: { "enqueued" => true, "idpk" => idpk })
+    end
+    result
+  end
+
   def self.reserve_pending_bid(bid)
     return persist_reservation_conflict(bid) unless bid.side == "sell"
 
@@ -69,7 +94,7 @@ class SagaReservationService
                       intention.expires_at == bid.expires_at
     unless bid.proposal_idpk.present? && bid.amount.present? && bid.expires_at.present? &&
            offer && offer.reserved_quantity >= bid.quantity && valid_intention
-      return persist_reservation_conflict(bid)
+      return release_unadoptable_reservation(bid, offer)
     end
 
     body = reservation_payload(bid)
@@ -147,7 +172,6 @@ class SagaReservationService
       },
       to_city: bid.buyer_city
     )
-    publish_feed_after_commit("saga-failed", bid, bid.bid_idpk, reason: reason, stage: "reserve")
     body = rejection_payload(reason, available)
     store_result(bid, "reserve", SellMarketBidJob::REJECTION_CODES.fetch(reason), body)
     log_after_commit(:warn, "saga_reservation_rejected", bid, bid.bid_idpk, reason: reason, available: available)
@@ -155,8 +179,24 @@ class SagaReservationService
   end
   private_class_method :reject_reservation
 
+  # Bid en "proposing" cuya reserva no se puede adoptar (datos incompletos o que no calzan): se libera
+  # lo que tenga reservado y se rechaza, para que la saga termine limpia en Rechazado y el comprador
+  # reciba bid-rejected, en vez de dejar la energía retenida hasta el cleanup.
+  def self.release_unadoptable_reservation(bid, offer)
+    if offer && bid.side == "sell"
+      offer.update!(reserved_quantity: [offer.reserved_quantity - bid.quantity, 0].max)
+      publish_offer_update(offer, bid.cycle_id)
+    end
+    SwapIntention.find_by(idpk: bid.proposal_idpk)&.update!(status: :rejected) if bid.proposal_idpk.present?
+    reason = offer&.active? ? "QUANTITY_UNAVAILABLE" : "OFFER_WITHDRAWN"
+    reject_reservation(bid, reason, available_quantity(offer))
+  end
+  private_class_method :release_unadoptable_reservation
+
+  # Conflicto de negocio (el bid ya no está para reservar): "reserved": false hace que la Lambda lo
+  # devuelva como resultado y la saga termine en Rechazado, no en Falla. No toca la reserva.
   def self.persist_reservation_conflict(bid)
-    body = { "error" => "BID_NOT_RESERVABLE" }
+    body = { "reserved" => false, "reason" => "BID_NOT_RESERVABLE", "error" => "BID_NOT_RESERVABLE" }
     store_result(bid, "reserve", 409, body)
     log_after_commit(:warn, "saga_reservation_conflict", bid, bid.bid_idpk, status: bid.status)
     Result.new(http_status: 409, body: body)
