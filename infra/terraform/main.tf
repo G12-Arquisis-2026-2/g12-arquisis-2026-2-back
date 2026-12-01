@@ -92,6 +92,11 @@ data "aws_iam_policy_document" "lambda_assume" {
       type        = "Service"
       identifiers = ["lambda.amazonaws.com"]
     }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = ["624005845126"]
+    }
   }
 }
 
@@ -152,6 +157,11 @@ data "aws_iam_policy_document" "sfn_assume" {
     principals {
       type        = "Service"
       identifiers = ["states.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceAccount"
+      values   = ["624005845126"]
     }
   }
 }
