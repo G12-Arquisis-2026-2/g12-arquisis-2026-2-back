@@ -65,3 +65,35 @@ Se opta por la Alternativa 1. El connector sigue siendo la única puerta: abre u
 5. **Respuestas a la ciudad que envió, con el formato del curso:** Exitoso en pruebas locales y en CI. Los ack y nack a otras ciudades salieron con routing key `city.{CIUDAD}` y `user_id` `city.TK3`. Los 12 mensajes que genera nuestro código (ack y nack hacia la central y hacia otra ciudad, bid, bid-accepted, bid-rejected y las tres ofertas) validan contra los schemas oficiales v3.0.2. Además, los 140 ejemplos oficiales del curso pasan por nuestro validador como tests.
 6. **Mitigación del riesgo abierto:** Exitoso en pruebas locales. El broker de prueba rechazó una oferta con `ACCESS_REFUSED`. El mensaje quedó fallido con ese motivo, el canal del outbox se reabrió y el mensaje siguiente salió, sin reiniciar el contenedor.
 7. **Respeto al límite del curso:** Parcial. El tope de 50 por minuto está cubierto por tests con un reloj simulado, pero no se midió contra el broker real.
+
+
+## Incidente en producción: connector detenido 18 días (7 a 25 de noviembre)
+
+Este incidente reexamina la decisión en la E3. El connector sigue siendo la única puerta al broker, pero cambió cómo se recupera cuando pierde el broker.
+
+### Qué pasó
+
+1. **7 de noviembre, 06:22 UTC (03:22 en Chile):** la EC2 (t3.micro, 1 GB de RAM) se quedó sin memoria.
+   - Usaba ~90 % de la RAM y ~1 GB de swap, con un I/O wait de 95-100 %.
+   - El servicio web dejó de responder.
+   - El broker cerró la conexión del connector por heartbeats perdidos.
+2. **El connector se apagó por diseño.** El de la E1-E2 terminaba con `exit(1)` tras 120 s sin broker (`MAX_SECONDS_OFFLINE = 120` y `exit(1)` en `connector/consumer.rb:14` y `:185-188` en el commit efda4bb, el último antes del incidente). Contaba con que Docker lo reiniciara: el compose de producción tenía `restart: unless-stopped` en el connector (`docker-compose.prod.yml:38` en efda4bb).
+3. **Docker no lo levantó.** Intentó reiniciarlo, pero containerd respondió `AlreadyExists` y Docker dejó de reintentar. Ninguna alerta avisó.
+4. **Recuperación:** el connector estuvo detenido hasta el 25 de noviembre a las 20:53, cuando se reinició a mano.
+
+### Causa
+
+1. **Memoria insuficiente:** web, worker, connector y Postgres compartían 1 GB.
+2. **Una sola capa de recuperación:** el reinicio de Docker nunca se había probado bajo esa falla, y no había una alerta que lo respaldara. Este ADR probó la reconexión reiniciando el broker (Evaluación de Resultados, punto 2), pero no con el host sin memoria ni con Docker sin poder reiniciar el contenedor.
+
+### Qué se cambió
+
+1. **El connector ya no sale por falta de broker** (commit e32681b, 26 de noviembre):
+   - `connector/lib/broker_supervisor.rb` revisa la conexión cada 5 s. Si Bunny deja de recuperarse solo, cierra esa conexión y abre una nueva (`drop_abandoned`).
+   - Si la cola `market.TK3` no existe, reintenta abrirla cada 30 s (`MARKET_RETRY_SECONDS = 30`).
+   - `exit(1)` queda solo para el canal de `city` cerrado por el broker (`broker_supervisor.rb:1-3`).
+   - `connector/lib/broker_session.rb` agrupa una conexión con sus consumidores (`city` y `market`).
+   - **Prueba local:** con el broker detenido 4 minutos, el connector no se reinició (`RestartCount` 0) y volvió a consumir solo.
+2. **Alertas (E3):** "Consumidor detenido" y "Outbox con atraso". Se dispararon en producción el 30 de noviembre al detener el connector. Hoy un corte así se ve en minutos, no en días. [COMPLETAR: hora de la caída y de cada alerta del 30 de noviembre]
+3. **Memoria:** Se cambió la EC2 de t3.micro (1 GB) a t3.small (2 GB).
+
