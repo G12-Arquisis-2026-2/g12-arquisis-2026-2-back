@@ -1,5 +1,6 @@
 require 'minitest/autorun'
 require 'json'
+require 'bigdecimal'
 require 'aws-sdk-dynamodb'
 require 'aws-sdk-states'
 require_relative '../lib/saga_callback'
@@ -8,8 +9,11 @@ require_relative '../lib/master_client'
 require_relative 'support/samples'
 
 class SagaCallbackTest < Minitest::Test
+  # imita Aws::DynamoDB::Client con simple_attributes (por omision): recibe y devuelve valores Ruby.
+  # si le llega un { 'S' => ... } falla como la tabla real (token_key es S, no M)
   class FakeDynamoDB
     Response = Struct.new(:item)
+    ValidationException = Class.new(StandardError)
 
     attr_reader :items, :lookups, :deletions
 
@@ -20,21 +24,41 @@ class SagaCallbackTest < Minitest::Test
     end
 
     def put_item(table_name:, item:)
-      @items[item.fetch('token_key').fetch('S')] = item
+      token_key = string_key!(item)
+      item.each { |name, value| simple_value!(name, value) }
+      @items[token_key] = item.transform_values { |value| value.is_a?(Integer) ? BigDecimal(value) : value }
     end
 
     def get_item(table_name:, key:, consistent_read:)
-      token_key = key.fetch('token_key').fetch('S')
+      token_key = string_key!(key)
       @lookups << token_key
       Response.new(@items[token_key])
     end
 
     def delete_item(table_name:, key:, condition_expression:, expression_attribute_values:)
-      token_key = key.fetch('token_key').fetch('S')
-      expected_token = expression_attribute_values.fetch(':task_token').fetch('S')
+      token_key = string_key!(key)
+      expected_token = expression_attribute_values.fetch(':task_token')
+      simple_value!(':task_token', expected_token)
       @deletions << token_key
       item = @items[token_key]
-      @items.delete(token_key) if item&.dig('task_token', 'S') == expected_token
+      @items.delete(token_key) if item && item['task_token'] == expected_token
+    end
+
+    private
+
+    def string_key!(attributes)
+      value = attributes.fetch('token_key')
+      unless value.is_a?(String)
+        raise ValidationException, "Type mismatch for key token_key expected: S actual: #{value.class}"
+      end
+
+      value
+    end
+
+    def simple_value!(name, value)
+      return if value.is_a?(String) || value.is_a?(Integer) || value.is_a?(BigDecimal)
+
+      raise ValidationException, "#{name} debe ser un valor Ruby simple, no #{value.class}"
     end
   end
 
@@ -102,9 +126,9 @@ class SagaCallbackTest < Minitest::Test
     @dynamodb.put_item(
       table_name: 'energyshark-task-tokens',
       item: {
-        'token_key' => { 'S' => key },
-        'task_token' => { 'S' => task_token },
-        'expires_at' => { 'N' => expires_at.to_s }
+        'token_key' => key,
+        'task_token' => task_token,
+        'expires_at' => expires_at
       }
     )
   end
@@ -371,6 +395,30 @@ class SagaCallbackTest < Minitest::Test
         end
       end
     end
+  end
+
+  def test_rejects_low_level_attribute_values_like_the_real_table
+    assert_raises(FakeDynamoDB::ValidationException) do
+      @dynamodb.get_item(table_name: 't', key: { 'token_key' => { 'S' => 'proposal-key' } }, consistent_read: true)
+    end
+  end
+
+  # con el cliente real del SDK: lo que viaja a DynamoDB debe ser token_key {S}, no {M}
+  def test_real_sdk_client_sends_token_key_as_string_attribute
+    client = Aws::DynamoDB::Client.new(region: 'us-east-1', stub_responses: true, credentials: Aws::Credentials.new('a', 'b'))
+    client.stub_responses(:get_item, { item: { 'task_token' => 'task-token', 'expires_at' => 2_000_000_000 } })
+    step_functions = FakeStepFunctions.new
+    callback = SagaCallback.new(dynamodb: client, step_functions: step_functions, table_name: 'energyshark-task-tokens',
+                                log: ->(_line) {}, sleeper: ->(_seconds) {})
+
+    event = swap_event('swap-proposed', { 'idpk' => 'proposal-key', 'swapId' => 'swap-1' })
+    assert_equal :done, callback.call(event)
+    assert_equal 'task-token', step_functions.successes.first[:task_token]
+
+    get_request, delete_request = client.api_requests.map { |request| JSON.parse(request[:context].http_request.body.read) }
+    assert_equal({ 'token_key' => { 'S' => 'proposal-key' } }, get_request.fetch('Key'))
+    assert_equal({ 'token_key' => { 'S' => 'proposal-key' } }, delete_request.fetch('Key'))
+    assert_equal({ ':task_token' => { 'S' => 'task-token' } }, delete_request.fetch('ExpressionAttributeValues'))
   end
 
   private

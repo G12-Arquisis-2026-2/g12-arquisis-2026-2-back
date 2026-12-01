@@ -222,12 +222,14 @@ module EnergySharkSaga
 
       ttl = token_expiry(expires_at)
       normalized_keys.each do |key|
+        # Aws::DynamoDB::Client usa simple_attributes por omisión: recibe valores Ruby y hace el
+        # marshalling él mismo. Un { "S" => ... } se mandaría como mapa (M) y la tabla espera S.
         item = {
-          "token_key" => { "S" => key },
-          "task_token" => { "S" => task_token },
-          "expires_at" => { "N" => ttl.to_s }
+          "token_key" => key,
+          "task_token" => task_token.to_s,
+          "expires_at" => ttl
         }
-        item["idempotency_key"] = { "S" => idempotency_key } if idempotency_key
+        item["idempotency_key"] = idempotency_key.to_s if idempotency_key
         @client.put_item(table_name: @table_name, item: item)
       end
     end
