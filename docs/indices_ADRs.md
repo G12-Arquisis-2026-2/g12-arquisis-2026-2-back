@@ -22,7 +22,7 @@ Los archivos ADR se numeran en el orden en que se escribieron, que no coincide c
 
 | Decisión del enunciado | Archivo | Mecanismo elegido | Commit del ADR |
 | --- | --- | --- | --- |
-| AD7: orquestación de swaps | [ADR7](ADR7.md) | Dos máquinas Standard de Step Functions (vendedor y comprador) con Lambdas y task tokens en DynamoDB con TTL | ef518ed (2026-11-29) |
+| AD7: orquestación de swaps | [ADR7](ADR7.md) | Dos máquinas Standard de Step Functions (vendedor y comprador) con Lambdas y task tokens en DynamoDB con TTL | ef518ed (2026-11-29); infraestructura inicial de la tabla el f93cc3c (2026-11-27) |
 | AD8: publicación confiable | [ADR8](ADR8.md) | Outbox en la misma transacción que el cambio, con reserva de filas, y el inicio de sagas por el mismo relay | 3bb3121 (2026-11-26) |
 
 ## Re-examen en la E3
