@@ -1,4 +1,4 @@
-# EnergyShark · Backend de Tokyo-3 (TK3) · Entrega 2
+# EnergyShark · Backend de Tokyo-3 (TK3) · Entrega E3
 
 Backend del nodo de la ciudad **Tokyo-3 (TK3)** para EnergyShark (IIC2173, 2026-2). En la E2 (protocolo v3), el nodo compra y vende energía directamente con otras ciudades. La wallet de la central actúa como escrow: custodia créditos (`CR`) y energía (`KWH`), y liquida cada swap en una sola transacción.
 
@@ -62,17 +62,19 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
  | [docs/monitoreo-e2.md](docs/monitoreo-e2.md) | Cómo replicar el monitoreo (New Relic APM e infraestructura, logs) |
 
 ## Alertas New Relic
-| Nombre | Query NRQL | Operador | Umbral | Ventana (for at least) | Donde mirar |
-| --- | --- | --- | --- |--- | --- | 
-| Wallet lenta | `SELECT percentile(duration, 95) FROM Span WHERE name LIKE '%wallet%' OR http.url LIKE '%wallet%'` | `above` (>) | 2.5 | 1 minute | Dashboard de observabilidad, logs estructurados del backend filtrando por `cycleId` y `swapId` |
-| Consumidor detenido | `SELECT count(*) OR 0 FROM Transaction WHERE name LIKE '%EventsController#create%' OR request.uri = '/events'` | `equals` (=)| 0 | 10 minutes | Estado del contenedor en EC2 y logs del contenedor, Pestaña **Auditoría (RF05)** en el frontend |
-| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM LedgerDelta` | `above` (>)| 0 |  1 minute | Logs de reconciliación filtrando por `cycleId`,  consola de AWS Step Functions, pestaña **Auditoría (RF05)** en el frontend |
-| Saga atascada | `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn` (supuesto: nombres de la integración CloudWatch de New Relic, confirmar en el Data Explorer) | `above` (>)| 0 |  5 minutes (la integración consulta CloudWatch cada 5 min) | Consola de **AWS Step Functions** , buscar la traza exacta en `StructuredLogger` |
-| Outbox con atraso | `SELECT max(outbox_oldest_pending_age_seconds) OR 0 FROM OutboxLag` | `above` (>)| 30 |  1 minute | Tabla `outbox` en PostgreSQL, Logs del worker despachador del outbox y conectividad de red hacia el broker AMQP / AWS Step Functions |
+
+| # | Alerta (`alertCode`) | Condición | Umbral | Ventana | Tiempo de detección | Canal |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **1** | **Wallet lenta** (`WALLET_SLOW`) | Latencia HTTP p95 de peticiones salientes hacia el servicio Wallet | `p95 > 2.5s` (superior al p95 base medido en E2) | `1 min` (evaluación continua) | `≤ 1 min` | Email (New Relic Workflow) + Feed SSE (`alert-triggered` / `alert-resolved`) |
+| **2** | **Consumidor detenido o atrasado** (`CONSUMER_STOPPED`) | Ausencia de mensajes procesados desde `city.{CODE}` / `market.{CODE}` o desconexión AMQP en `connector` | `0 mensajes` procesados | `10 min` (medio ciclo) | `≤ 2 min` tras cumplirse la ventana | Email (New Relic Workflow) + Feed SSE (`alert-triggered` / `alert-resolved`) |
+| **3** | **Ledger desviado** (`LEDGER_DRIFT`) | Diferencia entre el saldo local del ciclo y el saldo real reportado por `GET /balance` al cierre (`LedgerReconciliation`) | `abs(cr_delta) > 0` o `abs(kwh_delta) > 0` | Por cierre de ciclo (`1 min`) | `≤ 1 min` | Email (New Relic Workflow) + Feed SSE (`alert-triggered` / `alert-resolved`) |
+| **4** | **Saga atascada o fallando** (`SAGA_STUCK_FAILED`) | Ejecuciones de AWS Step Functions fallidas/abortadas/timeout (`ExecutionsFailed`, `ExecutionsTimedOut`, `ExecutionsAborted`) o abiertas tras `closesAt` | `> 0 ejecuciones` fallidas o abiertas `> 60s` post-cierre | `1 min` (evaluación continua) | `≤ 1 min` | Email (New Relic Workflow) + Feed SSE (`alert-triggered` / `alert-resolved`) |
+| **5** | **Outbox con atraso** (`OUTBOX_BACKLOG`) | Antigüedad de la fila pendiente más antigua en la tabla `outbox_messages` sin despachar a RabbitMQ | `edad > 30s` (máximo tolerado `45s`, meta de recuperación `≤ 60s`) | `30 seg` (evaluación continua) | `≤ 30 seg` | Email (New Relic Workflow) + Feed SSE (`alert-triggered` / `alert-resolved`) |
 
 ## Configuración
 
 Todas las variables están documentadas en [.env.example](.env.example). 
+
 Las de la E2 son:
 
 - `WALLET_URL`: URL de la wallet terminada en `/v1`

@@ -12,7 +12,7 @@
 ---
 
 ## 2. Alerta: Consumidor Detenido (`CONSUMER_STOPPED`)
-* **Qué significa:** El servicio `connector` dejó de procesar mensajes de las colas `city.{CODE}` y `market.{CODE}` durante una ventana de 20 minutos (1 ciclo completo) o perdió la conexión AMQP con el broker.
+* **Qué significa:** El servicio `connector` dejó de procesar mensajes de las colas `city.{CODE}` y `market.{CODE}` durante una ventana de 10 minutos (medio ciclo) o perdió la conexión AMQP con el broker.
 * **Dónde mirar primero:**
   1. Estado del contenedor en EC2 (`docker compose ps`) y logs del contenedor (`docker compose logs --tail=100 connector`).
   2. Pestaña **Auditoría (RF05)** en el frontend para descartar un bloqueo por mensajes malformados o `IDENTITY_MISMATCH` repetidos.
@@ -35,28 +35,41 @@
 
 ---
 
-## 4. Alerta: Saga Atascada o Fallando (`SAGA_STUCK_FAILED`)
-* **Qué significa:** Al menos una ejecución de `energyshark-saga-vendedor` o `energyshark-saga-comprador` terminó en `Falla` (`ExecutionsFailed`) o por timeout (`ExecutionsTimedOut`) en los últimos 5 minutos. Un rechazo de negocio (`Rechazado`) no cuenta: termina en éxito. Cada estado que espera tiene timeout (máximo 20 minutos), así que una saga atascada termina como falla o compensación y entra en esta alerta.
-* **Consulta:** `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn`, umbral `> 0` durante 5 minutos. Los nombres de métrica y del atributo del ARN son un supuesto de la integración CloudWatch de New Relic: confirmarlos en el Data Explorer.
-* **Dónde mirar primero:**
-  1. Consola de **AWS Step Functions** $\rightarrow$ filtrar ejecuciones por estado `Failed` o `Running` y abrir el grafo visual de estados.
-  2. Copiar el `swapId` / `cycleId` / `idpk` del input de la ejecución y buscar la traza exacta en los logs estructurados del backend (`StructuredLogger`).
-* **Primera acción de mitigación:**
-  1. Distinguir si el fallo es un rechazo normal de negocio (ej. `SWAP_NOT_PROPOSED` en el comprador) o un error técnico de integración/timeout.
-  2. Si quedó una reserva bloqueada sin completar el pago, verificar que la rama de compensación (estado `Compensar`) se haya ejecutado correctamente; de lo contrario, liberar la reserva manualmente o mediante reintento idempotente con el mismo `idpk`.
-
----
-
-### 5. Alerta: Outbox con atraso (`OUTBOX_BACKLOG`)
-- **Tiempo de detección objetivo:** ≤ 30 segundos.
-- **Canal de aviso:** Email / Slack (New Relic Workflow) y panel Actividad en Vivo (Feed SSE).
-- **1) Qué significa:** Existen mensajes en la tabla `outbox` pendientes de publicación hacia RabbitMQ (`market.{CODE}` o colas de ciudades pares) con una antigüedad superior a 30–45 segundos.
+## 4. Alerta: Saga atascada o fallando (`SAGA_STUCK_FAILED`)
+- **Condición y métricas confirmadas (CloudWatch / Step Functions en New Relic):**
+  - `aws.states.ExecutionsFailed > 0`
+  - `aws.states.ExecutionsTimedOut > 0`
+  - `aws.states.ExecutionsAborted > 0`
+  - Ejecuciones en estado `RUNNING` que superan el tiempo límite (`closesAt + 60s`).
+- **Umbral / Ventana / Detección / Canal:** `> 0` ejecuciones fallidas o abiertas `> 60s` tras `closesAt` | Ventana `1 min` | Detección `≤ 1 min` | Email + Feed SSE.
+- **1) Qué significa:** Una máquina de estados de AWS Step Functions (orquestadora del swap P2P) terminó en error (`FAILED` / `TIMED_OUT`), ejecutó una compensación por fallo o quedó detenida esperando respuesta de la wallet o del broker más allá del cierre del ciclo.
 - **2) Dónde mirar primero:**
-  - En PostgreSQL, revisar las filas pendientes más antiguas (`SELECT id, routing_key, status, created_at FROM outbox WHERE status = 'pending' ORDER BY created_at ASC LIMIT 10;`) y correlacionar por `cycleId`, `swapId` e `idpk`.
-  - Revisar estado y logs del contenedor **`connector`**: `docker compose ps connector` y `docker compose logs --tail=100 connector` (verificar errores de conexión AMQP o HTTP contra `/events/outbox`).
+  - Buscar el `swapId`, `cycleId` e `idpk` en los logs estructurados de New Relic (`level:ERROR` o `service:city-backend`).
+  - Abrir la ejecución exacta por `executionArn` (o filtrando por nombre con `swapId`) en la consola de **AWS Step Functions** e inspeccionar el grafo visual de estados y el payload de entrada/salida del paso en rojo.
 - **3) Primera acción de mitigación:**
-  - Verificar conectividad del contenedor **`connector`** con el broker RabbitMQ y reiniciar el worker si quedó bloqueado: `docker compose restart connector`.
-  - Confirmar en logs que `connector` retome el polling de `GET /events/outbox` y marque los envíos como `sent` en `POST /events/outbox/{id}` dentro de la meta de recuperación (≤ 60s).
+  - Confirmar en el historial de eventos de Step Functions si la rama de compensación revirtió la reserva local.
+  - Si quedó una ejecución abierta por timeout externo de la wallet, verificar el estado final de la transferencia en `GET /transfers/:id` y cerrar/conciliar el swap en el ledger antes del reporte de cierre.
+
+
+## 5. Alerta: Outbox con atraso (`OUTBOX_BACKLOG`)
+- **Condición / Umbral / Ventana / Detección / Canal:** Antigüedad de la fila pendiente más antigua en `outbox_messages` `> 30s` (máx. `45s`) | Ventana `30 seg` | Detección `≤ 30 seg` | Email + Feed SSE.
+- **1) Qué significa:** Existen mensajes persistidos en la tabla **`outbox_messages`** pendientes de ser publicados hacia RabbitMQ (`market.{CODE}` o colas de ciudades pares) por más de 30 segundos.
+- **2) Dónde mirar primero:**
+  - Consultar directamente en PostgreSQL las filas pendientes más antiguas:
+    ```sql
+    SELECT id, event_type, routing_key, status, created_at
+    FROM outbox_messages
+    WHERE status = 'pending'
+    ORDER BY created_at ASC
+    LIMIT 10;
+    ```
+  - Revisar estado y logs del contenedor **`connector`**: `docker compose ps connector` y `docker compose logs --tail=100 connector` (verificar errores de conexión AMQPS con el broker o fallos HTTP al consultar `GET /events/outbox`).
+- **3) Primera acción de mitigación:**
+  - Verificar conectividad de red entre **`connector`** y RabbitMQ y reiniciar el worker despachador si quedó bloqueado:
+    ```bash
+    docker compose restart connector
+    ```
+  - Confirmar en los logs que `connector` retoma el ciclo de lectura de `GET /events/outbox` y marca los registros en `outbox_messages` como enviados (`POST /events/outbox/{id}`) dentro de la meta de recuperación (`≤ 60s`).
 
 ---
 
