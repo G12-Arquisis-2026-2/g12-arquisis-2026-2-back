@@ -87,6 +87,7 @@ Canal de todas las alertas: workflow **"Enviar Alertas E3 al Feed SSE y Correo"*
 ## Configuración
 
 Todas las variables están documentadas en [.env.example](.env.example). 
+
 Las de la E2 son:
 
 - `WALLET_URL`: URL de la wallet terminada en `/v1`
