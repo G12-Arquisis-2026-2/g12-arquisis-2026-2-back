@@ -90,3 +90,11 @@ Las métricas se calculan sobre las ejecuciones del ciclo y se correlacionan por
 3. **Cierre limpio:** 60 segundos después de `closesAt`, hay cero ejecuciones abiertas de ese ciclo y cero reservas locales no liquidadas o no liberadas.
 
 Los porcentajes se calculan como numerador dividido por el total de ejecuciones o esperas aplicables al ciclo; el tercer objetivo se verifica con la métrica de ejecuciones activas y el ledger local.
+
+## Evaluación de Resultados
+
+1. **Vendedor:** en la prueba registrada de la saga del vendedor hubo **4 ejecuciones liquidadas, 7 canceladas y 0 fallas**.
+2. **Comprador:** las ejecuciones quedaron bloqueadas o rechazadas por estado insuficiente de la wallet; el resultado observado fue **rechazo funcional `INSUFFICIENT_ASSET`**, y no se consideró una falla de infraestructura de la saga.
+3. **Plazo de la propuesta:** `SwapExpiry` fija `expiresAt = min(now + SWAP_EXPIRES_SECONDS, closesAt - 30 s)`. Solo reserva si el plazo restante con respecto a `now` es de al menos 20 segundos. Así, una propuesta no debe vencer más tarde que 30 segundos antes del cierre del ciclo.
+4. **Expiración y compensación:** al recibir `swap-expired`, la saga del vendedor ejecuta la compensación y libera la reserva local. Una ejecución que llega a `swap-expired` después del vencimiento no queda esperando indefinidamente.
+5. **Cierre limpio:** después de completar las ejecuciones y compensaciones, no deben quedar ejecuciones abiertas ni reservas retenidas 60 segundos después de `closesAt`.
