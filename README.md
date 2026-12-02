@@ -73,13 +73,16 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
 
 
 ## Alertas New Relic
-| Nombre | Query NRQL | Operador | Umbral | Ventana (for at least) | Donde mirar |
-| --- | --- | --- | --- |--- | --- | 
-| Wallet lenta | `SELECT percentile(duration, 95) FROM Span WHERE name LIKE '%wallet%' OR http.url LIKE '%wallet%'` | `above` (>) | 2.5 | 1 minute | Dashboard de observabilidad, logs estructurados del backend filtrando por `cycleId` y `swapId` |
-| Consumidor detenido | `SELECT count(*) OR 0 FROM Transaction WHERE name LIKE '%EventsController#create%' OR request.uri = '/events'` | `equals` (=)| 0 | 10 minutes | Estado del contenedor en EC2 y logs del contenedor, Pestaña **Auditoría (RF05)** en el frontend |
-| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM LedgerDelta` | `above` (>)| 0 |  1 minute | Logs de reconciliación filtrando por `cycleId`,  consola de AWS Step Functions, pestaña **Auditoría (RF05)** en el frontend |
-| Saga atascada | `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn` (supuesto: nombres de la integración CloudWatch de New Relic, confirmar en el Data Explorer) | `above` (>)| 0 |  5 minutes (la integración consulta CloudWatch cada 5 min) | Consola de **AWS Step Functions** , buscar la traza exacta en `StructuredLogger` |
-| Outbox con atraso | `SELECT max(outbox_oldest_pending_age_seconds) OR 0 FROM OutboxLag` | `above` (>)| 30 |  1 minute | Tabla `outbox` en PostgreSQL, Logs del worker despachador del outbox y conectividad de red hacia el broker AMQP / AWS Step Functions |
+
+Canal de todas las alertas: workflow **"Enviar Alertas E3 al Feed SSE y Correo"** → **correo** al grupo + **webhook** a `POST /events/newrelic-webhook` (aparece en el feed SSE del panel). El tiempo de detección objetivo es la ventana de la condición más el retraso de agregación de New Relic (~2 min).
+
+| Nombre | Query NRQL | Condición | Ventana | Detección objetivo | Canal | Dónde mirar |
+| --- | --- | --- | --- | --- | --- | --- |
+| Wallet lenta | `SELECT percentile(duration, 95) FROM Span WHERE name LIKE '%wallet%' OR http.url LIKE '%wallet%'` | p95 > 2,5 s | 1 min | ≤ 3 min | Correo + feed | Dashboard de observabilidad; logs estructurados por `cycleId` y `swapId` |
+| Consumidor detenido | `SELECT count(*) OR 0 FROM Transaction WHERE name LIKE '%EventsController#create%' OR request.uri = '/events'` | = 0 eventos (o señal perdida 10 min) | 10 min | ≤ 12 min (simulacro del 30/11: ~6 min) | Correo + feed | Estado del contenedor `connector` en la EC2 y sus logs; pestaña **Auditoría (RF05)** |
+| Ledger desviado | `SELECT max(abs(delta)) OR 0 FROM LedgerDelta` | > 0 | 1 min | ≤ 3 min | Correo + feed | Logs de reconciliación por `cycleId`; evento `ledger-reconciled` en el feed; pestaña **Auditoría (RF05)** |
+| Saga atascada o fallando | `SELECT sum(aws.states.ExecutionsFailed) + sum(aws.states.ExecutionsTimedOut) FROM Metric WHERE aws.states.StateMachineArn LIKE '%:stateMachine:energyshark-saga-%' FACET aws.states.StateMachineArn` | > 0 | 5 min | ≤ 15 min (la integración con CloudWatch consulta cada 5 min) | Correo + feed | Consola de **AWS Step Functions** (historial de la ejecución); logs `StructuredLogger` por `swapId` |
+| Outbox con atraso | `SELECT max(outbox_oldest_pending_age_seconds) OR 0 FROM OutboxLag` | > 30 s (o señal perdida 10 min) | 1 min | ≤ 3 min | Correo + feed | Tabla `outbox_messages` en PostgreSQL; logs del connector (relay); conectividad con el broker y con Step Functions |
 
 ## Configuración
 
