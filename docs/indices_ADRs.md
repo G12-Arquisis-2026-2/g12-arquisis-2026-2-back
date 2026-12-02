@@ -29,8 +29,8 @@ Los archivos ADR se numeran en el orden en que se escribieron, que no coincide c
 
 | Decisión | Archivo | Qué cambió en la E3 | Commit |
 | --- | --- | --- | --- |
-| AD1: consumo de mensajes | [ADR1.1](ADR1.1.md#incidente-en-producción-connector-detenido-18-días-7-a-25-de-noviembre) | Se reexaminó por el incidente del connector detenido 18 días: el connector ya no se apaga sin broker y hay alertas que avisan en minutos | [COMPLETAR: commit de docs/e3-victor al hacer merge] |
-| AD8: publicación confiable | [ADR8](ADR8.md#reexamen-1-de-diciembre-bid-accepted-de-la-saga-por-el-outbox) | El `bid-accepted` de la saga pasa por el outbox (G04); la Lambda avisar ya no publica al broker | [COMPLETAR: commit de docs/e3-victor al hacer merge] |
+| AD1: consumo de mensajes | [ADR1.1](ADR1.1.md#incidente-en-producción-connector-detenido-18-días-7-a-25-de-noviembre) | Se reexaminó por el incidente del connector detenido 18 días: el connector ya no se apaga sin broker y hay alertas que avisan en minutos | 11cee59  |
+| AD8: publicación confiable | [ADR8](ADR8.md#reexamen-1-de-diciembre-bid-accepted-de-la-saga-también-pasa-por-el-outbox) | El `bid-accepted` de la saga pasa por el outbox (G04); la Lambda avisar ya no publica al broker | 11cee59  |
 
 ## Verificar el orden en el historial
 
