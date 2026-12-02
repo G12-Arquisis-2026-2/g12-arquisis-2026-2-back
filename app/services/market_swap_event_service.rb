@@ -1,4 +1,7 @@
 class MarketSwapEventService
+  # Rechazos de la wallet por falta de fondos (el único del contrato v3.0.2 es INSUFFICIENT_ASSET).
+  FUNDS_REJECTIONS = %w[INSUFFICIENT_ASSET].freeze
+
   def self.call(event)
     new(event).call
   end
@@ -137,9 +140,24 @@ class MarketSwapEventService
       end
     else
       bid.update!(status: "rejected")
+      halt_buying(bid) if FUNDS_REJECTIONS.include?(@event["reason"])
       MarketCycleJob.perform_later(bid.cycle_id)
     end
     true
+  end
+
+  # Si la wallet rechazó nuestro accept por fondos, volver a pujar en el mismo ciclo solo repite el
+  # rechazo (y el curso puede verlo como abuso). La marca queda en el ciclo, en la base, y
+  # MarketCycleJob#send_best_bid no envía más bids de compra en ese ciclo.
+  def halt_buying(bid)
+    now = Time.current
+    halted = Cycle.where(cycle_id: bid.cycle_id, buy_halted_at: nil)
+                  .update_all(buy_halted_at: now, buy_halt_reason: @event["reason"], updated_at: now)
+    return if halted.zero?
+
+    StructuredLogger.warn("buy_bids_halted", cycle_id: bid.cycle_id, swap_id: bid.swap_id, idpk: bid.bid_idpk,
+                                             reason: @event["reason"], asset: @data["asset"],
+                                             available: @data["available"], required: @data["required"])
   end
 
   def released
@@ -177,7 +195,8 @@ class MarketSwapEventService
   # Con la saga del vendedor, bid-accepted (y su evento del feed) lo encola el endpoint interno que
   # llama la Lambda avisar después de guardar su task token: SagaReservationService.enqueue_bid_accepted!
   def publish_bid_accepted(bid, token, expires_at)
-    return if SagaFlags.seller?
+    # Con reserva remota lo encola la Lambda avisar; en modo local (sin VPC) lo publica Rails aquí.
+    return if SagaFlags.seller? && ENV.fetch("SAGA_RESERVATION_ENABLED", "false") == "true"
 
     MarketFeed.bid_accepted(bid)
     self.class.enqueue_bid_accepted(bid, token, expires_at)

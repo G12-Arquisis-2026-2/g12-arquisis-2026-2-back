@@ -33,3 +33,10 @@ Optamos por **Generar y persistir la `Idempotency-Key` en Base de Datos**. Intro
 3. **Conciliación:** exitoso con una dependencia crítica: cada intención debe quedar asociada a su ciclo para filtrar correctamente los swaps settled.
 4. **Orden de eventos:** exitoso parcialmente. Las resoluciones adelantadas pueden crear o completar la intención, pero los montos pueden quedar incompletos si el evento de resolución no los incluye.
 5. **Cleanup:** exitoso. El job reutiliza una clave de cancelación persistida en vez de crear otra en cada minuto.
+
+### Evidencia
+Al auditar el registro persistente de deduplicación (GET /audit-logs?limit=100) y los saldos consolidados por ciclo (GET /cycles?limit=50), se comprobó la defensa efectiva contra reentregas at-least-once del broker RabbitMQ:
+
+Filtrado de duplicados por idpk: En una muestra reciente de 200 eventos duplicados interceptados, el 100% fue descartado bajo la acción ignored_ledger_unchanged con 0 mensajes válidos rechazados (97 offer, 92 offer-updated, 3 ack, 3 bid-accepted, 2 transfer, 1 bid, 1 swap-proposed y 1 swap-rejected). Por ejemplo, el evento idpk = 6e5433ef-5232-45a0-9cd2-83dc90e40e44 (offer-updated, duplicateMsgId = 0bedd7c6-c944-458f-994d-ce8a08a3437d) fue neutralizado sin alterar el estado del libro mayor.
+
+Integridad contable (LedgerDelta = 0): La reconstrucción determinista del ledger mantuvo consistencia exacta entre ciclos consecutivos (cycle-251828: budget = 816,951,844.1013, energy = 3,845.79; cycle-251829: budget = 817,310,554.4013, energy = -5,331.02; cycle-251830: budget = 817,637,309.5413, energy = -7,621.02), sin doble contabilización de transferencias ni liquidaciones.

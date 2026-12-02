@@ -27,7 +27,7 @@ Claude (app de chat): conversación de planificación y revisión. (https://clau
 Claude Code (terminal): programación agéntica sobre el repo del backend.
 
 > - **Cómo se usó:**
-Usé el chat de Claude como tutor y planificador: para entender el enunciado y el material del curso, decidir el orden de trabajo y que hacer en cada paso, porqué y de requisiro salía, redactar documentos, decidir sobre opciones de arquitectura, entender conceptos y generar prompts.
+Usé el chat de Claude como tutor y planificador: para entender el enunciado y el material del curso, decidir el orden de trabajo y que hacer en cada paso, porqué y de requisito salía, redactar documentos, decidir sobre opciones de arquitectura, entender conceptos y generar prompts.
 
 Claude Code me ayudaba leer los repos, escribir el código y los tests, correr las pruebas locales (RabbitMQ y Postgres desechables en Docker), entregar un informe y explicarme codigo y conceptos. Nunca hizo commit ni push, eso lo hice yo.
 
@@ -36,5 +36,20 @@ Yo decidí qué se hacía en cada paso, corrí los prompts, revisé los informes
 > - **Archivos/partes afectadas:**
 /connector, app/services, app/controllers/, app/models/, db/, test/, messaging/v3/
 
+## E3 
+> - **Modelo:**
+Claude Opus 5.5 (chat) y Claude Code (terminal)
 
+> - **Plataforma:**
+Claude (app de chat): conversación de planificación, resolución de problemas arquitectónicos y revisión. (https://claude.ai/share/b33d151e-0d58-40b4-a528-47d3c3efbf94)
+Claude Code (terminal): programación agéntica sobre el repo del backend (y revisión del frontend e infraestructura) 
 
+> - **Cómo se usó:**
+Usé el chat de Claude como tutor y planificador: para entender el enunciado y el material del curso, decidir el orden de trabajo y que hacer en cada paso, porqué y de requisito salía, redactar documentos, decidir sobre opciones de arquitectura, entender conceptos y generar prompts.
+
+Claude Code me ayudaba leer los repos, escribir el código y los tests, correr las pruebas locales (RabbitMQ y Postgres desechables en Docker), entregar un informe y explicarme codigo y conceptos. Nunca hizo commit ni push, eso lo hice yo.
+
+Yo decidí qué se hacía en cada paso, corrí los prompts, revisé los informes y los diffs antes de cada commit, y abrí los PR. Los cambios pasaron por revisión de compañeros.
+
+> - **Archivos/partes afectadas:**
+connector/, app/services, app/controllers/, app/models/, app/jobs/, config/, db/, test/, docs/

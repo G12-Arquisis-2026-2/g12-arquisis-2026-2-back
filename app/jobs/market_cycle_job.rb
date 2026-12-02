@@ -1,6 +1,14 @@
 class MarketCycleJob < ApplicationJob
   queue_as :default
 
+  # Tope de seguridad de bids de compra por ciclo (cualquier estado). Un ciclo sano manda uno a la
+  # vez y casi siempre 1 a 3; el tope corta un lazo de reintentos antes de que parezca abuso.
+  DEFAULT_MAX_BUY_BIDS_PER_CYCLE = 5
+
+  def self.max_buy_bids_per_cycle
+    Integer(ENV.fetch("MAX_BUY_BIDS_PER_CYCLE", DEFAULT_MAX_BUY_BIDS_PER_CYCLE))
+  end
+
   def perform(cycle_id)
     cycle = Cycle.find_by(cycle_id: cycle_id)
     return unless cycle&.market_strategy_id && cycle.closes_at
@@ -70,11 +78,23 @@ class MarketCycleJob < ApplicationJob
     end
   end
 
+  # Con el ciclo bloqueado: el job programado y los que encolan los eventos pueden correr a la vez,
+  # y sin el lock los dos verían "ningún bid pendiente" y mandarían uno cada uno.
   def send_best_bid(cycle, strategy, now)
+    cycle.with_lock { send_best_bid_locked(cycle, strategy, now) }
+  end
+
+  def send_best_bid_locked(cycle, strategy, now)
     timeout_unanswered_bids(cycle, now)
     needed = remaining_deficit(cycle)
     return if needed <= 0
+    # a lo sumo un bid de compra pendiente por ciclo (y por lo tanto por oferta)
     return if MarketBid.unresolved_buy(cycle.cycle_id).exists?
+    return skip_bid(cycle, "BUY_HALTED", reason: cycle.buy_halt_reason) if cycle.buy_halted_at
+
+    sent = MarketBid.where(cycle_id: cycle.cycle_id, side: "buy").count
+    max = self.class.max_buy_bids_per_cycle
+    return skip_bid(cycle, "BUY_BID_CAP", sent: sent, max: max) if sent >= max
 
     offers = MarketOffer.available.where(cycle_id: cycle.cycle_id).where.not(city_id: ENV.fetch("CITY_ID", "TK3"))
     candidate = NegotiationStrategyService.best_buy_bid(
@@ -107,6 +127,11 @@ class MarketCycleJob < ApplicationJob
       RabbitMQPublisher.publish(message, to_city: candidate[:city_id])
       MarketFeed.bid_placed(message[:idpk])
     end
+  end
+
+  def skip_bid(cycle, rule, **details)
+    StructuredLogger.warn("buy_bid_skipped", cycle_id: cycle.cycle_id, rule: rule, **details)
+    nil
   end
 
   def remaining_deficit(cycle)

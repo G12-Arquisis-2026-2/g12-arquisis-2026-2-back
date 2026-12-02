@@ -8,6 +8,7 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     @old_saga_start = ENV["SAGA_START_ENABLED"]
     @old_saga_seller = ENV["SAGA_SELLER_ENABLED"]
     @old_saga_buyer = ENV["SAGA_BUYER_ENABLED"]
+    @old_saga_reservation = ENV["SAGA_RESERVATION_ENABLED"]
     ENV["CITY_ID"] = "TK3"
     @cycle = Cycle.create!(
       cycle_id: "cycle-swap",
@@ -50,6 +51,7 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     @old_saga_start ? ENV["SAGA_START_ENABLED"] = @old_saga_start : ENV.delete("SAGA_START_ENABLED")
     @old_saga_seller ? ENV["SAGA_SELLER_ENABLED"] = @old_saga_seller : ENV.delete("SAGA_SELLER_ENABLED")
     @old_saga_buyer ? ENV["SAGA_BUYER_ENABLED"] = @old_saga_buyer : ENV.delete("SAGA_BUYER_ENABLED")
+    @old_saga_reservation ? ENV["SAGA_RESERVATION_ENABLED"] = @old_saga_reservation : ENV.delete("SAGA_RESERVATION_ENABLED")
   end
 
   private
@@ -96,8 +98,9 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
     assert_equal "proposed", @bid.reload.status
   end
 
-  test "does not publish bid-accepted directly when saga start is enabled" do
+  test "does not publish bid-accepted directly when saga start is enabled with remote reservation" do
     ENV["SAGA_START_ENABLED"] = "true"
+    ENV["SAGA_RESERVATION_ENABLED"] = "true"
     token = "signed-swap-token"
     claims = {
       "sub" => "swap-1",
@@ -122,6 +125,37 @@ class MarketSwapEventServiceTest < ActiveSupport::TestCase
 
     assert_equal "proposed", @bid.reload.status
     assert_not OutboxMessage.exists?(message_type: "bid-accepted")
+  end
+
+  test "publishes bid-accepted from Rails when the seller saga runs with local reservation" do
+    ENV["SAGA_START_ENABLED"] = "true"
+    ENV["SAGA_RESERVATION_ENABLED"] = "false"
+    token = "signed-swap-token"
+    claims = {
+      "sub" => "swap-1",
+      "proposer" => "TK3",
+      "give" => { "asset" => "KWH", "amount" => 40 },
+      "take" => { "asset" => "CR", "amount" => 800 },
+      "memo" => @offer.offer_id,
+      "exp" => 1.minute.from_now.to_i
+    }
+
+    with_singleton_stub(WalletTokenValidator, :verify!, claims) do
+      MarketSwapEventService.call(
+        "type" => "swap-proposed",
+        "data" => {
+          "idpk" => @proposal_idpk,
+          "swapId" => "swap-1",
+          "expiresAt" => 1.minute.from_now.iso8601,
+          "token" => token
+        }
+      )
+    end
+
+    assert_equal "proposed", @bid.reload.status
+    accepted = OutboxMessage.find_by!(message_type: "bid-accepted")
+    assert_equal "swap-1", accepted.payload.dig("data", "swapId")
+    assert_equal token, accepted.payload.dig("data", "swapToken")
   end
 
   test "publishes bid-accepted directly when only the seller saga is turned off" do

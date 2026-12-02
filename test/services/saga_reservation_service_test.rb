@@ -79,6 +79,20 @@ class SagaReservationServiceTest < ActiveSupport::TestCase
     assert_equal 0, FeedEvent.where(event_type: "saga-started").count
   end
 
+  test "a reservation without enough time before the close is rejected as MARKET_CLOSED" do
+    travel_to Time.utc(2026, 12, 1, 18, 0, 0) do
+      @cycle.update!(last_bid_at: 40.seconds.from_now, closes_at: 45.seconds.from_now)
+      bid = incoming_bid(quantity: 40)
+
+      result = SagaReservationService.reserve!(bid_idpk: bid.bid_idpk)
+
+      assert_equal false, result.body.fetch("reserved")
+      assert_equal "MARKET_CLOSED", result.body.fetch("reason")
+      assert_equal "rejected", bid.reload.status
+      assert_equal 0, @offer.reload.reserved_quantity
+    end
+  end
+
   test "insufficient inventory returns the expected business rejection" do
     @offer.update!(reserved_quantity: 70)
     bid = incoming_bid(quantity: 40)

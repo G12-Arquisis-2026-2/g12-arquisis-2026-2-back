@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_30_201000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_200000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -20,6 +20,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_30_201000) do
     t.string "reason", null: false
     t.jsonb "raw_payload", default: {}, null: false
     t.datetime "created_at", null: false
+    t.index "((raw_payload ->> 'cycleId'::text)), created_at", name: "index_audit_logs_imbalance_settlement_on_cycle_id", where: "((event_type)::text = 'IMBALANCE_SETTLEMENT'::text)"
   end
 
   create_table "cycles", force: :cascade do |t|
@@ -53,9 +54,12 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_30_201000) do
     t.datetime "reconciliation_scheduled_at"
     t.datetime "reconciled_at"
     t.jsonb "reconciliation_details", default: {}, null: false
+    t.datetime "buy_halted_at"
+    t.string "buy_halt_reason"
     t.index ["cycle_id"], name: "index_cycles_on_cycle_id", unique: true
     t.index ["market_strategy_id"], name: "index_cycles_on_market_strategy_id"
     t.index ["report_msg_id"], name: "index_cycles_on_report_msg_id"
+    t.index ["valid_until", "id"], name: "index_cycles_on_valid_until_and_id"
   end
 
   create_table "demand_events", force: :cascade do |t|
@@ -257,6 +261,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_30_201000) do
     t.decimal "budget_change", null: false
     t.jsonb "raw_data", default: {}, null: false
     t.datetime "created_at", null: false
+    t.index "(((raw_data -> 'data'::text) ->> 'becauseOf'::text))", name: "index_transactions_transfer_on_because_of", where: "((operation_type)::text = 'transfer'::text)"
     t.index ["cycle_id"], name: "index_transactions_on_cycle_id"
     t.index ["idpk"], name: "index_transactions_on_idpk", unique: true
   end

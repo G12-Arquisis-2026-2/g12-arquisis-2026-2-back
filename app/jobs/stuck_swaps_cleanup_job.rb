@@ -5,6 +5,10 @@ class StuckSwapsCleanupJob < ApplicationJob
   queue_as :default
 
   SAGA_START_GRACE_PERIOD = 90.minutes
+  # Reserva en modo local (SAGA_RESERVATION_ENABLED distinto de "true"): la Lambda compensar no libera nada,
+  # así que una saga que termina sin evento de la wallet deja la reserva a cargo de este job. 25 min cubre
+  # Proponer (TimeoutSeconds 1200) más sus reintentos, y la libera antes del cierre del ciclo.
+  LOCAL_SAGA_GRACE_PERIOD = 25.minutes
   NO_SWAP_ID_GRACE_PERIOD = 1.hour
   # Must stay synchronized with EnergySharkSaga::IDPK_NAMESPACE and both stable-ID tests.
   SAGA_IDPK_NAMESPACE = "1b671a64-40d5-491e-99b0-da01ff1f3341".freeze
@@ -83,8 +87,12 @@ class StuckSwapsCleanupJob < ApplicationJob
 
   def grace_elapsed?(intention, saga_start, now)
     anchor = [intention.expires_at, saga_start&.sent_at].compact.max
-    grace_period = saga_start.present? ? SAGA_START_GRACE_PERIOD : NO_SWAP_ID_GRACE_PERIOD
+    grace_period = saga_start.present? ? saga_grace_period : NO_SWAP_ID_GRACE_PERIOD
     anchor && now >= anchor + grace_period
+  end
+
+  def saga_grace_period
+    ENV.fetch("SAGA_RESERVATION_ENABLED", "false") == "true" ? SAGA_START_GRACE_PERIOD : LOCAL_SAGA_GRACE_PERIOD
   end
 
   def saga_cancel_idempotency_key(saga_start, swap_id)
