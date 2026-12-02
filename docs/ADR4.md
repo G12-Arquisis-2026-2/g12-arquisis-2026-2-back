@@ -33,3 +33,8 @@ La configuración se lee y actualiza mediante `GET /market-strategy` y `PUT /mar
 1. **Cambio dinámico sin redespliegue:** exitoso. La API permite leer y actualizar el multiplicador, el límite comprador y el span.
 2. **Precios controlados:** exitoso en implementación; las rutas deshabilitadas usan su costo específico y no el costo normal.
 3. **Trazabilidad:** exitoso. El ciclo conserva la estrategia usada, aunque conviene seguir probando cambios concurrentes entre el status-statement y una actualización de estrategia.
+
+### Evidencia 
+A partir de los últimos 50 ciclos ejecutados consultados en producción (GET /cycles?limit=50 y GET /market-strategy), se verificó la aplicación dinámica de parámetros de mercado sin necesidad de redespliegue:
+
+Distribución de estrategias aplicadas: 25 ciclos operaron con configuración conservadora de compra (sellPriceMultiplier = 1.1, maxBuyEffectivePriceRatio = 0.01, spanSeconds = 60) y 25 ciclos con configuración agresiva (sellPriceMultiplier = 1.1, maxBuyEffectivePriceRatio = 1.0, spanSeconds = 60), confirmando la persistencia y trazabilidad por ciclo (marketStrategy) ante cambios en tiempo de ejecución.
