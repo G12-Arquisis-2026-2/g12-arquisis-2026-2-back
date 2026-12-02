@@ -113,7 +113,7 @@ Nunca subir `.env`, `.pem` ni la API key al repositorio.
 | `SAGA_BUYER_ENABLED` / `SAGA_SELLER_ENABLED` | `true` / `true` | Saga por rol |
 | `SAGA_CALLBACKS_ENABLED` | `true` | El connector reanuda las sagas con los eventos de la wallet |
 | `SAGA_RESERVATION_ENABLED` | `false` | Reserva remota (Lambdas en VPC). Apagada: el vendedor corre en modo local |
-| `OUTBOX_CLAIM_ENABLED` | según ADR8 | Claim con `SKIP LOCKED` en el relay |
+| `OUTBOX_CLAIM_ENABLED` | `false` | Claim con `SKIP LOCKED` en el relay. Apagado: el relay publica en orden con un solo consumidor (el connector). Ver ADR8 |
 | `SELL_PRICE_ALLOW_BELOW_BUYBACK` | `true` | Permite ofrecer bajo el buyback. Se usó para conseguir el primer swap; con `sell_price_multiplier = 1.1` no tiene efecto |
 | `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` | `3600` | Thruster no corta el stream SSE a los 30 s |
 | `RAILS_MAX_THREADS` | `10` | Hilos de Puma (el SSE ocupa un hilo por conexión) |
