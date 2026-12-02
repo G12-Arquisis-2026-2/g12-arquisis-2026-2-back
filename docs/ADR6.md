@@ -34,3 +34,8 @@ Optamos por el **Bloqueo Pesimista en Base de Datos (Row-level lock)**. Dado que
 2. **Rendimiento:** exitoso. PostgreSQL mantiene el lock solo durante operaciones locales breves y no durante la llamada HTTP externa.
 3. **Fallo parcial:** parcialmente exitoso. Si Rails cae entre la reserva y la llamada a la Wallet, el cleanup o el evento posterior deben cerrar y liberar el estado pendiente.
 4. **ACK/nack del consumidor:** exitoso en pruebas cuando el bid queda aceptado o rechazado una sola vez; el mensaje repetido puede confirmar sin recrear reservas.
+
+### Evidencia
+Sobre una ventana continua de 50 ciclos operativos en producción (GET /cycles?limit=50), el motor de negociación procesó 360 ofertas de compra enviadas (bidsSent) y 44 propuestas recibidas (bidsReceived), coordinando un total de 39 swaps atómicos sin condiciones de carrera ni sobreventa de inventario:
+
+Distribución de estados de swaps: 8 settled (liquidados exitosamente), 30 cancelled (compensados limpiamente ante rechazo o insuficiencia de saldo) y 1 expired (cerrado por vencimiento antes del límite del ciclo), manteniendo 0 swaps colgados o inconsistentes entre el ledger local y la Wallet v3.

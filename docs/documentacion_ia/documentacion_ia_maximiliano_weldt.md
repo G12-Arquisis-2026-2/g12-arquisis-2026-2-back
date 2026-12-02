@@ -27,15 +27,15 @@ Usé Gemini para estructurar el proyecto y sus componentes. Al principio, la IA 
 db/migrate, app/controllers, app/services, app/models, app/jobs, app/workers
 
 
-## E2
+## E3
 
 > - **Modelo:** 
-Gemini 3.1 y copilot de vscode
+Gemini Hydrogen y copilot de vscode
 > - **Plataforma:** 
 Gemini de navegador: https://share.gemini.google/Ti4wEabIiXyi
 
 > - **Cómo se usó:** 
-Usé Gemini para estructurar el proyecto y sus componentes. Al principio, la usé de reconocimiento para saber donde implementar que cosa, luego me ayudo en la implementcion del consumer de callbacks, los lambdas de verificar, reconciliar, reservar y compensar, luego me ayudo a juntar mi trabajo con el de los otros integrantes y empezar las sagas y para corregir errores de la e2.
+Usé Gemini para estructurar el proyecto y sus componentes. Al principio, la usé de reconocimiento para saber donde implementar que cosa, luego me ayudo en la implementcion del consumer de callbacks, los lambdas de verificar, reconciliar, reservar y compensar, luego me ayudo a juntar mi trabajo con el de los otros integrantes y empezar las sagas y para corregir errores de la E2.
 
 > - **Archivos/partes afectadas:** 
 db/migrate, app/controllers, app/services, app/models, app/jobs, app/workers, connector/, infra/
