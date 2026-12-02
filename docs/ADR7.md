@@ -1,67 +1,100 @@
-# ADR7: Consumo de dos colas y respuestas a otras ciudades
+# ADR7: Orquestación de swaps con Step Functions
 
 ## Contexto
 
-En la E1 el sistema consumía una sola cola (`city.TK3`) y respondía siempre a la central. El ADR1 decidió que el connector es la única puerta entre el broker y nuestro sistema: la API nunca abre una conexión al broker, para que una caída del broker no la bote. La E2 (protocolo v3) obliga a reexaminar esa decisión, porque cambia tres cosas:
+En la E2, el ciclo de vida de un swap se reparte entre el consumer RabbitMQ, los jobs de Rails y las llamadas a la wallet. El flujo funciona, pero sus pasos, esperas, reintentos y compensaciones quedan distribuidos en código y son difíciles de inspeccionar durante una falla. La E3 exige que cada operación se pueda seguir de punta a punta, sin cambiar el protocolo v3, la mecánica del mercado ni la autoridad de la wallet.
 
-1. Una segunda cola, `market.TK3`: Ahí llegan las ofertas de todas las ciudades (`offer`, `offer-updated`, `offer-withdrawn`) y el aviso `market-closed`. Son difusión: nadie los responde con `ack`.
-2. Mensajes directos entre ciudades: `bid`, `bid-accepted` y `bid-rejected` viajan por `energy.x` con routing key `city.{CIUDAD}`. El `ack` o `nack` de esos mensajes va a la ciudad que los envió, no a la central.
-3. Verificación de identidad en el receptor: Toda ciudad publica con la propiedad AMQP `user_id` igual a `city.{CODE}`, y la central con `user_id` `central`. Antes la central filtraba a quien se hacía pasar por otro, ahora el receptor compara `user_id` con el `cityId` y responde `nack` `IDENTITY_MISMATCH` (403) si no corresponden.
+Un swap puede esperar eventos de la wallet durante un ciclo de 20 minutos. Si el proceso que inició una llamada cae mientras espera, la operación debe poder reanudarse; si el evento no llega, la espera debe terminar y liberar las reservas locales. La integración debe además tolerar mensajes duplicados, respuestas tardías y errores transitorios sin repetir efectos en la wallet.
 
-Además, una inundación de ofertas o de bids no debe frenar los mensajes de la central (`status-statement`, `transfer`, `distance-table`), que deciden el financiamiento, las multas y el costo de transporte. El curso limita a 60 las operaciones de mercado por minuto, y la cola `market.TK3` guarda a lo sumo un ciclo de mensajes (máximo 5 000, el broker descarta los más antiguos).
+## Fuerzas
+
+- **Flujo observable:** cada paso, espera, error y compensación debe poder inspeccionarse por ejecución.
+- **Sin cambios al contrato v3:** se conservan los mensajes, endpoints, códigos de error y límites de la E2.
+- **Wallet como autoridad:** el ledger local sigue siendo una proyección aplicada por el consumer; no se mueve a la máquina de estados.
+- **Idempotencia:** cada reintento de una escritura a la wallet usa la misma `Idempotency-Key`, persistida antes de la primera llamada.
+- **Sin carreras de eventos:** el task token debe persistirse antes de llamar a la wallet, porque un evento puede llegar mientras la llamada aún está en curso.
+- **Cierre acotado:** toda espera tiene timeout; al cierre del ciclo no deben quedar ejecuciones abiertas ni reservas locales retenidas.
+- **Despliegue reversible:** las nuevas ejecuciones se habilitan detrás de un feature flag y se prueban gradualmente, un ciclo a la vez.
 
 ## Alternativas consideradas
 
-1. **El mismo connector, con un segundo canal y consumidor para `market.TK3`:** cada cola tiene su propio canal, con confirmación manual y prefetch 1.
-   - *Pro:* Reutiliza toda la resiliencia del ADR1 (reconexión, vigilancia y healthcheck). Las credenciales siguen en un solo lugar y la API sigue sin tocar el broker. Como los canales son independientes, un atasco en el mercado no frena la cola de la ciudad.
-   - *Contra:* Si el proceso muere, se cortan las dos colas a la vez. Además, el connector concentra más responsabilidades (dos canales y el hilo del outbox).
-2. **Un segundo contenedor de connector dedicado a `market.TK3`:**
-   - *Pro:* Una falla en el consumo del mercado no afecta a la cola de la ciudad.
-   - *Contra:* Duplica configuración, credenciales, monitoreo y despliegue (Sofi). Son dos procesos con el mismo usuario del broker, más difíciles de razonar. La ganancia en aislamiento es poca, porque la alternativa 1 ya separa por canal.
-3. **La API consume `market.TK3` directamente:**
-   - *Pro:* Un salto menos para las ofertas.
-   - *Contra:* Rompe el ADR1: la API tendría una conexión al broker y una caída del broker podría botarla. La validación de mensajes quedaría repartida en dos lugares.
-4. **El mismo connector, pero `market.TK3` con confirmación automática (auto-ack):** el broker borra cada mensaje apenas lo entrega.
-   - *Pro:* Más simple y más rápido.
-   - *Contra:* Si la API está caída, la oferta se pierde sin reintento y el libro de ofertas queda incompleto. Rompe la regla del ADR1 de confirmar al broker solo después de guardar.
+1. **Orquestar vendedor y comprador en dos máquinas Standard de Step Functions, con Lambdas para las operaciones externas y callback por task token.**
+   - *Pro:* el flujo y sus transiciones quedan visibles; los retries, catches y timeouts tienen un lugar explícito; las tareas pueden esperar sin mantener un proceso de Rails ocupado.
+   - *Contra:* agrega AWS, permisos IAM, Lambdas y almacenamiento de tokens; las llamadas al consumer y a Step Functions deben correlacionarse y observarse.
+2. **Mantener la coreografía de E2 en RabbitMQ y Rails, agregando más estados y jobs.**
+   - *Pro:* reutiliza el runtime actual y no agrega servicios de orquestación.
+   - *Contra:* el estado del swap seguiría repartido entre colas, base de datos y jobs; sería más difícil ver una ejecución completa y asegurar timeout y compensación uniformes.
+3. **Una sola máquina de estados para ambos roles.**
+   - *Pro:* menos recursos de Step Functions que desplegar.
+   - *Contra:* mezcla flujos con responsabilidades y compensaciones distintas, y multiplica las ramas condicionales. Dos máquinas hacen explícita la diferencia entre aceptar una compra y cumplir una venta.
+
+Para almacenar los task tokens se consideran:
+
+1. **DynamoDB con TTL:** almacén durable y administrado, consultable por la identidad del evento que reanuda la espera. Requiere permisos adicionales y el TTL es limpieza eventual, no un mecanismo de timeout.
+2. **PostgreSQL:** reutiliza la base existente, pero añade consultas concurrentes del consumer a la base de Rails y acopla el callback a su disponibilidad y esquema.
+3. **Solo el historial de Step Functions:** evita otro almacenamiento, pero no ofrece al consumer una búsqueda directa y durable del task token por el identificador de un evento entrante.
 
 ## Decisión
 
-Se opta por la Alternativa 1. El connector sigue siendo la única puerta: abre un canal y un consumidor por cola, ambos con confirmación manual y prefetch 1. Los mensajes de `market.TK3` se confirman al broker (para sacarlos de la cola), pero nunca se responden con `ack` del protocolo. Las respuestas a mensajes de otras ciudades van a `city.{esa ciudad}`. Lo que la API quiere enviar a otra ciudad o al mercado pasa por el outbox del ADR1, que ahora guarda el destino (exchange y routing key).
+Se opta por la alternativa 1 y por DynamoDB con TTL para los task tokens.
+
+Se despliegan dos máquinas **Standard**: una para el rol vendedor y otra para el comprador. Cada ejecución representa una operación y recibe como nombre el `idpk` del mensaje iniciador, según AD8. La selección de estrategia y oferta permanece fuera de la saga.
+
+Los flujos son:
+
+- **Vendedor:** reservar energía localmente; proponer el swap a la wallet; avisar al comprador; esperar el evento de cierre; reconciliar el ledger; y terminar liquidado o cancelar y compensar la reserva cuando corresponda.
+- **Comprador:** verificar el token del swap; comprobar la ventana de tiempo; aceptar el swap; reconciliar el ledger; y terminar liquidado o rechazado, incluyendo el rechazo funcional `SWAP_NOT_PROPOSED` cuando aplique.
+
+Las tareas que esperan confirmación usan el patrón callback de Step Functions. Antes de llamar a la wallet, la tarea persiste el task token y la identidad necesaria para encontrarlo. El consumer sigue consumiendo RabbitMQ y aplicando cada evento al ledger una sola vez (AD5); después busca el token y llama a `SendTaskSuccess` o `SendTaskFailure`. La búsqueda usa `data.idpk` para `swap-proposed` y `swap-rejected`, y `swapId` para `swap-settled`, `swap-cancelled` y `swap-expired`. La tabla conserva los tokens solo hasta su expiración; el timeout de la espera lo impone la máquina, no el TTL.
+
+Las Lambdas llaman a la wallet por HTTP y publican los mensajes que les corresponden. La política de respuesta distingue:
+
+- `202`: esperar el evento correspondiente mediante callback.
+- `200`: continuar según el estado devuelto por la wallet.
+- `429`: reintentar respetando `Retry-After` y reutilizando la misma `Idempotency-Key`.
+- `502`, `503` y `504`: reintentar con backoff y la misma `Idempotency-Key`.
+- `422 IDEMPOTENCY_MISMATCH`, `401` y `404`: no reintentar automáticamente; propagar el error al manejo explícito de la saga.
+
+Cada estado de espera tiene un timeout y una ruta de error o compensación que deja la operación en un estado terminal y libera las reservas locales que ya no correspondan. Los reintentos de tareas no generan nuevas claves de idempotencia. Los tokens y secretos no se escriben en logs; los roles solo reciben los permisos necesarios para sus tareas y callbacks.
 
 ## Justificación
 
-- **La cola de la central no espera al mercado:** con un canal por cola, cada consumidor procesa su propia fila de mensajes, así que una ráfaga de ofertas no retrasa un `status-statement`.
-- **Se mantiene el aislamiento del ADR1:** la API sigue sin conexión al broker, y una caída del broker solo afecta al connector.
-- **Cero pérdida de mensajes en las dos colas:** igual que en el ADR1, un mensaje solo se confirma al broker después de que la API lo guardó. Si la API está caída, la oferta espera en la cola en vez de perderse, que es lo que descarta la alternativa 4.
-- **Identidad verificada en la frontera:** el connector compara `user_id` con `cityId` antes de entregar el mensaje a la API. Ante un `user_id` que no corresponde, responde `nack` `IDENTITY_MISMATCH` a la ciudad que realmente envió (la del `user_id`). Un mensaje que dice venir de la central sin `user_id` `central` se descarta sin respuesta, como indica el contrato v3.0.2.
-- **Respeto al límite del curso:** el connector publica a lo sumo 50 mensajes por minuto a otras ciudades o al mercado, para dejar margen bajo el límite de 60. Superarlo, o inundar de bids, puede significar un bloqueo.
+- Step Functions ofrece un historial por operación que permite inspeccionar qué paso falló sin reconstruir el flujo a partir de varios jobs y colas.
+- Las dos máquinas representan los procesos diferentes de vendedor y comprador sin cambiar el protocolo ni concentrar toda la lógica de mercado en una definición condicional.
+- El callback permite esperar eventos sin dejar un worker ocupado. Persistir primero el token evita perder una respuesta rápida de la wallet.
+- El consumer mantiene la responsabilidad ya existente de procesar los eventos y actualizar el ledger una sola vez; la orquestación no convierte el ledger local en autoridad.
+- Los timeouts explícitos evitan esperas indefinidas. El TTL limita la retención de tokens vencidos, pero no sustituye el control de timeout de Step Functions.
+- Los retries con la misma clave mantienen la idempotencia frente a fallas de red y respuestas transitorias de la wallet.
 
 ## Consecuencias
 
-- **Positivas:** Una sola pieza que operar y defender, con las mismas tácticas de disponibilidad del ADR1. La cola de la central no se frena por el tráfico del mercado, y la regla de confirmar después de guardar se mantiene en las dos colas.
-- **Negativas:** El connector se vuelve más complejo. Si la API está caída por más de un ciclo, el broker descarta ofertas viejas de `market.TK3`, es aceptable, porque una oferta de un ciclo pasado ya no sirve. Queda un riesgo abierto: si el broker real rechaza por permisos una publicación a otra ciudad o al mercado, cierra el canal, y la vigilancia del ADR1 reiniciaría el contenedor con el mismo mensaje pendiente. Se mitigará reabriendo solo el canal del outbox y marcando ese mensaje como fallido.
+- **Positivas:** las ejecuciones, esperas, fallas y compensaciones quedan visibles; se puede medir su duración y correlacionar el historial con `cycleId`, `swapId` e `idpk`.
+- **Negativas:** el sistema depende de Step Functions, Lambda y DynamoDB, además de la configuración de red, roles y permisos correspondientes. Un fallo de integración puede dejar la operación esperando hasta que venza su timeout.
+- **Riesgos y mitigaciones:** el TTL puede eliminar elementos después de su hora de expiración, no exactamente en ella; por eso cada estado de espera tiene su propio timeout y la máquina gestiona la compensación. La activación gradual detrás del flag permite volver al flujo anterior si una ejecución real no se completa correctamente.
+- **Fuera de alcance:** no se cambia la semántica del protocolo v3, la estrategia de mercado, la autoridad de la wallet, ni el mecanismo de publicación durable del outbox definido por AD8.
 
-- Logs del connector con los dos consumidores activos y su recuperación tras un corte del broker.
-- El `ack` de un `bid` real enviado a `city.{otra ciudad}`, visible en el log y en la auditoría.
-- Ningún `nack` `UNKNOWN_TYPE` a mensajes v3 válidos durante el período de evaluación.
-- Ningún bloqueo por superar el límite de operaciones de mercado.
+## Estimación de costo
 
-## Análisis Postmortem
+Para una estimación inicial se presupuestan **16 transiciones Standard por ejecución** como promedio de planificación para cualquiera de los dos roles, incluyendo estados de control, pero sin reintentos. Se debe reemplazar este supuesto por el promedio observado en las métricas una vez desplegadas las definiciones. Con `N` ejecuciones por ciclo, 72 ciclos diarios y el precio de referencia de USD 0,025 por cada 1.000 transiciones:
 
-### Modificaciones y Adaptaciones durante Implementación
-1. **Validación alineada con los schemas oficiales:** La decisión no decía contra qué se validaba. En la práctica, el validador se ajustó a los schemas del curso (energyshark-contracts v3.0.2), que mandan cuando hay diferencias con el texto. Eso corrigió el error de la demo de la E1: un `distance-table` sin `cycleId` recibía `ack` y ahora recibe `nack` `MALFORMED_MESSAGE`. Se mantuvo el principio de lector tolerante: se exigen los campos obligatorios, pero los campos extra se ignoran, aunque los mensajes de la central sean cerrados en el schema.
-2. **Reglas de identidad más finas:** Además de comparar `user_id` con `cityId`, un mensaje de ciudad sin `user_id` también recibe `IDENTITY_MISMATCH`, y un mensaje que dice venir de la central sin `user_id` `central` se descarta sin respuesta, como indica el contrato v3.0.2. Las ofertas solo se aceptan si llegan por `market.offer.{su cityId}`, y `market-closed` solo por `market.closed`, para que otra ciudad no pueda cerrarnos el mercado con un mensaje falso.
-3. **Riesgo abierto mitigado:** El ADR dejaba como riesgo que un rechazo de permisos del broker cerrara el canal del outbox y reiniciara el contenedor. Se implementó la mitigación: el mensaje queda fallido con el motivo del broker, se abre un canal nuevo y se sigue. La vigilancia ahora solo termina el proceso por los canales de consumo (city y market).
-4. **Anomalías de la demo sobre las dos colas:** Se agregaron dos comportamientos que el ADR no describía. Tras una reconexión, el connector republica la oferta vigente del ciclo con el mismo `idpk` (anomalía 5). Ante un bid repetido, el outbox reenvía la misma respuesta (`bid-accepted` o `bid-rejected`) con el mismo `idpk` (anomalía 1).
-5. **Límite más estricto que el del curso:** El tope de 50 por minuto cuenta ofertas, bids y respuestas a otras ciudades. El `marketOpsPerMinute` del curso cuenta solo ofertas. Se dejó más estricto a propósito, para no arriesgar un bloqueo.
-6. **Contract tests:** Para comprobar que lo que publicamos cumple el contrato, se agregó un workflow de CI que genera los mensajes con nuestro propio código y los valida con el validador oficial del curso.
+`costo mensual ≈ 16 × N × 72 × 30 ÷ 1.000 × USD 0,025`
 
-### Evaluación de Resultados
-1. **La cola de la central no espera al mercado:** Parcial. Cada cola tiene su propio canal y su propio consumidor, cubierto por tests. No se midió con una ráfaga real de ofertas. Queda un caso que sí frena la cola de la ciudad: si la API responde 500 de forma repetida para un mensaje (por ejemplo, un `swap-proposed` con token inválido), el connector reintenta hasta 4 veces antes de descartarlo y, con prefetch 1, la cola espera unos 65 segundos.
-2. **Se mantiene el aislamiento del ADR1:** Exitoso en pruebas locales. Con un RabbitMQ de prueba, después de `docker restart` del broker, los dos consumidores (`city.TK3` y `market.TK3`) volvieron solos, sin reiniciar el contenedor del connector. Si la cola del mercado no existe, el connector sigue consumiendo la de la ciudad. La API no tiene conexión al broker.
-3. **Cero pérdida de mensajes en las dos colas:** Parcial. Las dos colas usan confirmación manual y prefetch 1, y un mensaje solo se confirma al broker después de que la API lo guardó; está cubierto por tests. Se mantienen las dos excepciones conocidas: el descarte tras 4 errores 500 (ADR1) y las ofertas de más de un ciclo, que el broker descarta por TTL.
-4. **Identidad verificada en la frontera:** Exitoso en pruebas locales. Un bid de HGW con su `user_id` recibió `ack` en `city.HGW`. Un mensaje de HGW que decía venir de MET recibió `nack` `IDENTITY_MISMATCH` en `city.HGW`, la ciudad que realmente lo publicó. Un `market-closed` enviado por `market.offer.HGW` se descartó.
-5. **Respuestas a la ciudad que envió, con el formato del curso:** Exitoso en pruebas locales y en CI. Los ack y nack a otras ciudades salieron con routing key `city.{CIUDAD}` y `user_id` `city.TK3`. Los 12 mensajes que genera nuestro código (ack y nack hacia la central y hacia otra ciudad, bid, bid-accepted, bid-rejected y las tres ofertas) validan contra los schemas oficiales v3.0.2. Además, los 140 ejemplos oficiales del curso pasan por nuestro validador como tests.
-6. **Mitigación del riesgo abierto:** Exitoso en pruebas locales. El broker de prueba rechazó una oferta con `ACCESS_REFUSED`. El mensaje quedó fallido con ese motivo, el canal del outbox se reabrió y el mensaje siguiente salió, sin reiniciar el contenedor.
-7. **Respeto al límite del curso:** Parcial. El tope de 50 por minuto está cubierto por tests con un reloj simulado, pero no se midió contra el broker real.
+Para una ejecución por ciclo, el estimado bruto de Step Functions es **USD 0,86 al mes**. No incluye Lambda, DynamoDB, CloudWatch, transferencias, reintentos ni descuentos de nivel gratuito; el costo real se revisa con las métricas y las alertas de presupuesto de AWS.
+
+## Objetivos medibles por ciclo
+
+Las métricas se calculan sobre las ejecuciones del ciclo y se correlacionan por `cycleId`:
+
+1. **Resolución antes del cierre:** al menos el 95 % de las ejecuciones iniciadas llega a un estado terminal (liquidado, rechazado, cancelado o expirado) antes de `closesAt`.
+2. **Espera sin timeout:** al menos el 99 % de los callbacks de wallet recibe su evento antes del timeout configurado para esa espera.
+3. **Cierre limpio:** 60 segundos después de `closesAt`, hay cero ejecuciones abiertas de ese ciclo y cero reservas locales no liquidadas o no liberadas.
+
+Los porcentajes se calculan como numerador dividido por el total de ejecuciones o esperas aplicables al ciclo; el tercer objetivo se verifica con la métrica de ejecuciones activas y el ledger local.
+
+## Evaluación de Resultados
+
+1. **Vendedor:** en la prueba registrada de la saga del vendedor hubo **4 ejecuciones liquidadas, 7 canceladas y 0 fallas**.
+2. **Comprador:** las ejecuciones quedaron bloqueadas o rechazadas por estado insuficiente de la wallet; el resultado observado fue **rechazo funcional `INSUFFICIENT_ASSET`**, y no se consideró una falla de infraestructura de la saga.
+3. **Plazo de la propuesta:** `SwapExpiry` fija `expiresAt = min(now + SWAP_EXPIRES_SECONDS, closesAt - 30 s)`. Solo reserva si el plazo restante con respecto a `now` es de al menos 20 segundos. Así, una propuesta no debe vencer más tarde que 30 segundos antes del cierre del ciclo.
+4. **Expiración y compensación:** al recibir `swap-expired`, la saga del vendedor ejecuta la compensación y libera la reserva local. Una ejecución que llega a `swap-expired` después del vencimiento no queda esperando indefinidamente.
+5. **Cierre limpio:** después de completar las ejecuciones y compensaciones, no deben quedar ejecuciones abiertas ni reservas retenidas 60 segundos después de `closesAt`.

@@ -25,7 +25,7 @@ Fuente editable: [`uml/componentes-e2.puml`](uml/componentes-e2.puml) (PlantUML)
 
 ## Explicación
 
-**Las dos colas.** El connector es la única pieza conectada al broker (ADR1, re-examinado en ADR7). Tiene un consumidor por cola, cada uno en su propio canal, con confirmación manual y prefetch 1. El de `city.TK3.q` valida el envelope y el `user_id`, y responde ACK o NACK al remitente, sea la central u otra ciudad. El de `market.TK3` guarda el feed, que no se responde. Como cada cola tiene su canal, una ráfaga de ofertas no retrasa un `status-statement`. Un mensaje se confirma al broker solo después de que `POST /events` lo guardó.
+**Las dos colas.** El connector es la única pieza conectada al broker (ADR1, re-examinado en [ADR1.1](ADR1.1.md)). Tiene un consumidor por cola, cada uno en su propio canal, con confirmación manual y prefetch 1. El de `city.TK3.q` valida el envelope y el `user_id`, y responde ACK o NACK al remitente, sea la central u otra ciudad. El de `market.TK3` guarda el feed, que no se responde. Como cada cola tiene su canal, una ráfaga de ofertas no retrasa un `status-statement`. Un mensaje se confirma al broker solo después de que `POST /events` lo guardó.
 
 **El cliente de la wallet.** `WalletClient` es el único componente que habla con la wallet. Antes de cada escritura guarda la `Idempotency-Key` en la base y la reutiliza en cada reintento ante 502, 503, 504, 429 o timeout (ADR5). El resultado llega después como evento `swap-*` por `city.TK3.q`, y `MarketSwapEventService` lo aplica una sola vez, apareándolo por `idpk`. `WalletTokenValidator` verifica el `swapToken` contra el JWKS antes de aceptar un swap.
 

@@ -44,9 +44,11 @@ class SellMarketBidJob < ApplicationJob
           bid.update!(status: "rejected")
         end
       end
+      publish_rejection(bid, rejection, offer) if rejection
     end
 
-    return publish_rejection(bid, rejection, offer) if rejection
+    return if rejection
+    return if SagaFlags.seller?
 
     result = WalletClient.new.propose_swap(
       give: { asset: "KWH", amount: bid.quantity },
@@ -57,18 +59,19 @@ class SellMarketBidJob < ApplicationJob
     )
     return if result.success? || result.retry_required?
 
-    release_reservation!(bid)
-    publish_rejection(bid, "QUANTITY_UNAVAILABLE", offer)
+    MarketBid.transaction do
+      release_reservation!(bid)
+      publish_rejection(bid, "QUANTITY_UNAVAILABLE", offer)
+    end
   end
 
   private
 
   def reserve!(bid, offer, cycle)
-    now = Time.current
     price = offer.price_per_energy.to_d
     amount = (bid.quantity * price).round(2)
-    expires_at = [now + 60.seconds, cycle.closes_at].compact.min
-    return false if expires_at <= now
+    expires_at = SwapExpiry.for(cycle)
+    return false unless expires_at
 
     proposal_idpk = SecureRandom.uuid
     bid.update!(
@@ -93,11 +96,31 @@ class SellMarketBidJob < ApplicationJob
     )
     SwapIntention.create!(
       idpk: proposal_idpk,
+      cycle_id: bid.cycle_id,
       give_amount: bid.quantity,
       take_amount: amount,
       expires_at: expires_at,
       status: :pending
     )
+    if SagaFlags.seller?
+      RabbitMQPublisher.start_saga(
+        role: :seller,
+        name: bid.bid_idpk,
+        input: {
+          proposalIdpk: proposal_idpk,
+          quantity: bid.quantity,
+          amount: amount,
+          offerId: bid.offer_id,
+          expiresAt: expires_at.iso8601,
+          bidIdpk: bid.bid_idpk,
+          bidMsgId: bid.bid_msg_id,
+          buyerCity: bid.buyer_city,
+          cycleId: bid.cycle_id,
+          sellerCity: ENV.fetch("CITY_ID", "TK3"),
+          pricePerEnergy: bid.price_per_energy
+        }
+      )
+    end
     true
   end
 
@@ -110,12 +133,13 @@ class SellMarketBidJob < ApplicationJob
       end
       bid.update!(status: "rejected")
       SwapIntention.find_by(idpk: bid.proposal_idpk)&.update!(status: :rejected)
+      publish_offer_update(bid)
     end
-    publish_offer_update(bid)
   end
 
   def publish_rejection(bid, reason, offer)
     reason ||= "OFFER_WITHDRAWN"
+    MarketFeed.bid_rejected(bid, reason: reason)
     data = {
       target: bid.bid_msg_id,
       offerId: bid.offer_id,

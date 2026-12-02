@@ -29,3 +29,17 @@
 >   - `frontend/src/pages/MarketAdmin/MarketAdminPage.tsx`
 >   - `frontend/src/pages/SpanExperiment/SpanExperimentPage.tsx`
 >   - `frontend/src/pages/MarketAdmin/MarketAdminPage.tsx`
+
+## E3
+> - **Modelo:** 3.8 Flash
+
+> - **Plataforma:** Gemini
+> - **Cómo se usó:** Se uso en la logica de FeedEvents y StructuredLogger para tener una estable conexion con new relic.
+
+> - **Archivos/partes afectadas:** 
+>   - `frontend/src/hooks/useEventFeed.ts`
+>   - `frontend/src/components/LiveActivityPanel.tsx`
+>   - `frontend/src/components/LiveActivityPanel.css`
+>   - `app/controllers/new_relic_webhooks_controller.rb`
+>   - `app/controllers/events_controller.rb`
+>   - `app/controllers/event_feed_controller.rb`

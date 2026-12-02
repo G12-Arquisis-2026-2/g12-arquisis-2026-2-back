@@ -19,15 +19,14 @@ class MessageProcessor
   # no se pudo publicar el ack o el nack: es problema de la conexion con el broker, no del mensaje
   class PublishError < StandardError; end
 
-  # offers: OfferMemory donde se anota cada status-statement guardado (nil = no se anota)
   def initialize(master:, publisher:, queue: :city, log: ->(text) { puts "[Connector] #{text}" },
-                 sleeper: ->(s) { sleep s }, offers: nil)
+                 sleeper: ->(s) { sleep s }, saga_callbacks: nil)
     @master = master
     @publisher = publisher
     @queue = queue
-    @offers = offers
     @log = log
     @sleeper = sleeper
+    @saga_callbacks = saga_callbacks
     # fallos por msgId. en memoria: con prefetch(1) el requeue vuelve altiro a este mismo consumer
     @failures = {}
   end
@@ -145,9 +144,11 @@ class MessageProcessor
     result = @master.deliver(message)
 
     if result.saved?
+      callback_result = @saga_callbacks&.call(message)
+      return :wait if callback_result == :retry
+
       # ojo: primero guardar y despues el ack, si no podemos perder el mensaje
       publish { @publisher.ack(message, to_city: decision.reply_to) } if decision.send_ack
-      @offers&.status_received(message)
       @log.call("Mensaje #{message['msgId']} (#{message['type']}) guardado.")
       :done
     elsif result.invalid?

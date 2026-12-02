@@ -15,9 +15,12 @@ class AcceptMarketBidJobTest < ActiveSupport::TestCase
 
   setup do
     @old_city = ENV["CITY_ID"]
+    @old_saga_start = ENV["SAGA_START_ENABLED"]
+    @old_saga_seller = ENV["SAGA_SELLER_ENABLED"]
+    @old_saga_buyer = ENV["SAGA_BUYER_ENABLED"]
     ENV["CITY_ID"] = "TK3"
     @cycle = Cycle.create!(cycle_id: "cycle-buy", generation_capacity: 800, consumption: 900,
-                           generation_cost: 10, valid_until: 10.minutes.from_now)
+                           generation_cost: 10, closes_at: 6.minutes.from_now, valid_until: 10.minutes.from_now)
     @bid = MarketBid.create!(
       cycle_id: @cycle.cycle_id,
       offer_id: "HGW-cycle-buy",
@@ -34,7 +37,92 @@ class AcceptMarketBidJobTest < ActiveSupport::TestCase
     )
   end
 
-  teardown { ENV["CITY_ID"] = @old_city }
+  teardown do
+    ENV["CITY_ID"] = @old_city
+    @old_saga_start ? ENV["SAGA_START_ENABLED"] = @old_saga_start : ENV.delete("SAGA_START_ENABLED")
+    @old_saga_seller ? ENV["SAGA_SELLER_ENABLED"] = @old_saga_seller : ENV.delete("SAGA_SELLER_ENABLED")
+    @old_saga_buyer ? ENV["SAGA_BUYER_ENABLED"] = @old_saga_buyer : ENV.delete("SAGA_BUYER_ENABLED")
+  end
+
+  test "starts the buyer saga and skips the direct wallet accept when enabled" do
+    ENV["SAGA_START_ENABLED"] = "true"
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletTokenValidator, :verify!, token_claims) do
+      with_singleton_stub(WalletClient, :new, wallet) do
+        AcceptMarketBidJob.perform_now(@bid.bid_msg_id, accepted_message)
+      end
+    end
+
+    saga = OutboxMessage.find_by!(message_type: "saga-start")
+    assert_equal "buyer", saga.routing_key
+    assert_equal accepted_message["idpk"], saga.idpk
+    assert_equal(
+      {
+        "cycleId" => @bid.cycle_id,
+        "closesAt" => @cycle.closes_at.iso8601,
+        "swapId" => "swap-buy",
+        "expiresAt" => @bid.reload.expires_at.iso8601,
+        "acceptIdpk" => @bid.accept_idpk,
+        "bidIdpk" => @bid.bid_idpk,
+        "bidMsgId" => @bid.bid_msg_id,
+        "sellerCity" => @bid.seller_city,
+        "offerId" => @bid.offer_id,
+        "quantity" => 50,
+        "amount" => 1_000.0,
+        "swapToken" => "signed-token"
+      },
+      saga.payload.dig("data", "input")
+    )
+    assert_nil wallet.accepted
+  end
+
+  test "starts the buyer saga when only the seller saga is turned off" do
+    ENV["SAGA_START_ENABLED"] = "true"
+    ENV["SAGA_SELLER_ENABLED"] = "false"
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletTokenValidator, :verify!, token_claims) do
+      with_singleton_stub(WalletClient, :new, wallet) do
+        AcceptMarketBidJob.perform_now(@bid.bid_msg_id, accepted_message)
+      end
+    end
+
+    saga = OutboxMessage.find_by!(message_type: "saga-start")
+    assert_equal "buyer", saga.routing_key
+    assert_equal "swap-buy", saga.payload.dig("data", "input", "swapId")
+    assert_nil wallet.accepted
+  end
+
+  test "with the buyer saga turned off, accepts through the direct wallet path without a saga" do
+    ENV["SAGA_START_ENABLED"] = "true"
+    ENV["SAGA_BUYER_ENABLED"] = "false"
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletTokenValidator, :verify!, token_claims) do
+      with_singleton_stub(WalletClient, :new, wallet) do
+        AcceptMarketBidJob.perform_now(@bid.bid_msg_id, accepted_message)
+      end
+    end
+
+    assert_not OutboxMessage.exists?(message_type: "saga-start")
+    assert_equal @bid.reload.accept_idpk, wallet.accepted[:idempotency_key]
+  end
+
+  test "with the global saga flag unset, accepts directly without creating a saga" do
+    ENV.delete("SAGA_START_ENABLED")
+    ENV["SAGA_BUYER_ENABLED"] = "true"
+    wallet = SuccessfulWallet.new
+
+    with_singleton_stub(WalletTokenValidator, :verify!, token_claims) do
+      with_singleton_stub(WalletClient, :new, wallet) do
+        AcceptMarketBidJob.perform_now(@bid.bid_msg_id, accepted_message)
+      end
+    end
+
+    assert_not OutboxMessage.exists?(message_type: "saga-start")
+    assert_equal @bid.reload.accept_idpk, wallet.accepted[:idempotency_key]
+  end
 
   test "verifies the seller token and accepts the swap with a persisted idempotency key" do
     claims = token_claims
@@ -91,6 +179,8 @@ class AcceptMarketBidJobTest < ActiveSupport::TestCase
 
   def accepted_message
     {
+      "idpk" => "bid-accepted-idpk",
+      "msgId" => "bid-accepted-msg",
       "data" => {
         "target" => @bid.bid_msg_id,
         "offerId" => @bid.offer_id,

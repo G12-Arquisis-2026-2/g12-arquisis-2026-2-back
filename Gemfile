@@ -40,6 +40,7 @@ gem "jwt", "~> 2.10"
 
 # New Relic APM; se configura solo con variables de entorno (NEW_RELIC_LICENSE_KEY, NEW_RELIC_APP_NAME, NEW_RELIC_LOG)
 gem "newrelic_rpm"
+gem "aws-sdk-secretsmanager", "~> 1.0"
 
 group :development, :test do
   # See https://guides.rubyonrails.org/debugging_rails_applications.html#debugging-with-the-debug-gem

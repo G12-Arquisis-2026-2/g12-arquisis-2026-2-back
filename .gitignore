@@ -14,3 +14,13 @@
 .env.*
 !.env.example
 *.pem
+
+.DS_Store
+*.DS_Store
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+crash.log

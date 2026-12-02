@@ -1,0 +1,284 @@
+{
+  "Comment": "EnergyShark AD7 buyer swap saga",
+  "StartAt": "Verificar",
+  "States": {
+    "Verificar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-verificar",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.verification",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.verificationFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "TokenValido"
+    },
+    "TokenValido": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.verification.result.valid",
+          "BooleanEquals": true,
+          "Next": "RevisarPlazo"
+        }
+      ],
+      "Default": "Rechazado"
+    },
+    "RevisarPlazo": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-revisar-plazo",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.timeWindow",
+      "TimeoutSeconds": 15,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 1,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.timeWindowFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "DentroDelPlazo"
+    },
+    "DentroDelPlazo": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.timeWindow.result.eligible",
+          "BooleanEquals": true,
+          "Next": "Aceptar"
+        }
+      ],
+      "Default": "Rechazado"
+    },
+    "Aceptar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "energyshark-aceptar",
+        "Payload": {
+          "input.$": "$",
+          "taskToken.$": "$$.Task.Token"
+        }
+      },
+      "ResultPath": "$.acceptEvent",
+      "TimeoutSeconds": 1200,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "WalletTransient",
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": ["Wallet429"],
+          "IntervalSeconds": 30,
+          "BackoffRate": 2,
+          "MaxAttempts": 3,
+          "MaxDelaySeconds": 120
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "SWAP_NOT_PROPOSED",
+            "WalletRejected",
+            "WalletPermanent"
+          ],
+          "ResultPath": "$.acceptFailure",
+          "Next": "Rechazado"
+        },
+        {
+          "ErrorEquals": [
+            "States.Timeout"
+          ],
+          "ResultPath": "$.acceptFailure",
+          "Next": "Reconciliar"
+        },
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.acceptFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "EvaluarAceptacion"
+    },
+    "EvaluarAceptacion": {
+      "Type": "Choice",
+      "Comment": "Una respuesta 200 síncrona de la wallet trae su body sin type: se reconcilia contra la wallet.",
+      "Choices": [
+        {
+          "Not": {
+            "Variable": "$.acceptEvent.type",
+            "IsPresent": true
+          },
+          "Next": "Reconciliar"
+        },
+        {
+          "Variable": "$.acceptEvent.type",
+          "StringEquals": "swap-settled",
+          "Next": "Reconciliar"
+        },
+        {
+          "Variable": "$.acceptEvent.type",
+          "StringEquals": "swap-rejected",
+          "Next": "Rechazado"
+        }
+      ],
+      "Default": "Reconciliar"
+    },
+    "Reconciliar": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "energyshark-reconciliar",
+        "Payload.$": "$"
+      },
+      "ResultSelector": {
+        "result.$": "$.Payload"
+      },
+      "ResultPath": "$.reconciliation",
+      "TimeoutSeconds": 30,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "WalletPermanent",
+            "Function<WalletPermanent>",
+            "IDEMPOTENCY_MISMATCH"
+          ],
+          "MaxAttempts": 0
+        },
+        {
+          "ErrorEquals": ["Wallet429", "Function<Wallet429>"],
+          "IntervalSeconds": 10,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
+        },
+        {
+          "ErrorEquals": ["WalletTransient", "Function<WalletTransient>"],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        },
+        {
+          "ErrorEquals": [
+            "Lambda.ServiceException",
+            "Lambda.AWSLambdaException",
+            "Lambda.SdkClientException",
+            "States.Timeout"
+          ],
+          "IntervalSeconds": 2,
+          "BackoffRate": 2,
+          "MaxAttempts": 3
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": "$.reconciliationFailure",
+          "Next": "Falla"
+        }
+      ],
+      "Next": "EvaluarReconciliacion"
+    },
+    "EvaluarReconciliacion": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "settled",
+          "Next": "Liquidado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "cancelled",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "expired",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "rejected",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "not_found",
+          "Next": "Rechazado"
+        },
+        {
+          "Variable": "$.reconciliation.result.status",
+          "StringEquals": "proposed",
+          "Next": "Rechazado"
+        }
+      ],
+      "Default": "Falla"
+    },
+    "Rechazado": {
+      "Type": "Succeed"
+    },
+    "Liquidado": {
+      "Type": "Succeed"
+    },
+    "Falla": {
+      "Type": "Fail",
+      "Error": "BuyerSagaFailed",
+      "Cause": "La saga del comprador no pudo completar la operación."
+    }
+  }
+}

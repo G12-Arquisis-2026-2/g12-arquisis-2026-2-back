@@ -17,8 +17,11 @@ Rails.application.routes.draw do
   post '/events/rejected', to: 'events#rejected'
 
   # Mensajes por enviar a la central (los pide y los marca el connector)
-  get  '/events/outbox',     to: 'outbox#pending'
-  post '/events/outbox/:id', to: 'outbox#result'
+  get  '/events/outbox',               to: 'outbox#pending'
+  post '/events/outbox/claim',         to: 'outbox#claim'
+  get  '/events/outbox/current-offer', to: 'outbox#current_offer'
+  get  '/events/outbox/lag',           to: 'outbox#lag'
+  post '/events/outbox/:id',           to: 'outbox#result'
 
   # Endpoints requeridos (RF1, RF2, RF3, RF4)
   get '/history', to: 'history#index'
@@ -56,5 +59,17 @@ Rails.application.routes.draw do
       get "distances", to: "distances#index", as: :distances
       get "audit-logs", to: "audit_logs#index", as: :audit_logs
     end
+  end
+
+  # RF01 - Feed de eventos en tiempo real (E3)
+  post '/events/ticket', to: 'event_feed#ticket'
+  get  '/events/feed',   to: 'event_feed#index'
+  get  '/events/stream', to: 'event_feed#stream'
+  post '/events/newrelic-webhook', to: 'new_relic_webhooks#create'
+
+  namespace :internal do
+    post 'saga/reservations/reserve', to: 'saga_reservations#reserve'
+    post 'saga/reservations/compensate', to: 'saga_reservations#compensate'
+    post 'saga/bid-accepted', to: 'saga_reservations#bid_accepted'
   end
 end

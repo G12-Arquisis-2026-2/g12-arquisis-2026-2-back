@@ -17,3 +17,10 @@ Copilot VSCode
 Se uso copilot como ayuda para la correción de errores en la logica de negociación.
 > - **Archivos/partes afectadas:** 
 app/jobs, app/controllers, app/services
+## E2
+> - **Modelo:**
+Copilot VSCode
+> - **Como se uso:**
+Se uso copilot como ayuda para la correción de errores en la logica de negociación.
+> - **Archivos/partes afectadas:** 
+app/jobs, infra/lambdas, app/controllers

@@ -5,12 +5,16 @@ services:
     env_file: .env
     volumes:
       - pgdata:/var/lib/postgresql/data
-    # Sin "ports": solo accesible desde la red interna de compose
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 10s
       timeout: 5s
       retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   web:
     image: ${ECR_REGISTRY:-624005845126.dkr.ecr.us-east-2.amazonaws.com}/energyshark-back-web:latest
@@ -18,9 +22,17 @@ services:
     env_file: .env
     environment:
       RAILS_ENV: production
-      # Solid Queue corre dentro de Puma (config/puma.rb): sin esto el orquestador se encola y nunca corre
       SOLID_QUEUE_IN_PUMA: "true"
-    # Thruster escucha en el 80 del contenedor y hace proxy a Puma (3000)
+      # t3.small (2 GB), un solo proceso de Puma. Cada stream SSE ocupa un hilo de Puma mientras dura
+      # (máximo 25 s); con 10 hilos y 4 streams quedan 6 para /cycles y el resto.
+      RAILS_MAX_THREADS: ${RAILS_MAX_THREADS:-10}
+      SSE_MAX_STREAMS: ${SSE_MAX_STREAMS:-4}
+      SSE_MAX_SECONDS: ${SSE_MAX_SECONDS:-25}
+      # 10 de Puma + 4 de los streams + Solid Queue (3 hilos, dispatcher y supervisor)
+      DB_POOL: ${DB_POOL:-20}
+      AWS_REGION: us-east-2
+      SAGA_RESERVATION_ENABLED: ${SAGA_RESERVATION_ENABLED:-false}
+      SAGA_RESERVATION_SECRET_ID: ${SAGA_RESERVATION_SECRET_ID:-}
     ports:
       - "127.0.0.1:3000:80"
     depends_on:
@@ -32,17 +44,27 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   connector:
     image: ${ECR_REGISTRY:-624005845126.dkr.ecr.us-east-2.amazonaws.com}/energyshark-back-connector:latest
     restart: unless-stopped
     env_file: .env
     environment:
-      # Solo "true" publica hacia la central; si falta en el .env queda apagado
       ENABLE_PUBLISHER: ${ENABLE_PUBLISHER:-false}
+      AWS_REGION: us-east-2
     depends_on:
       web:
         condition: service_healthy
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   pgdata:

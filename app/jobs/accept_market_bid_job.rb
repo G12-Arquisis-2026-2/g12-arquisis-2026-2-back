@@ -40,12 +40,36 @@ class AcceptMarketBidJob < ApplicationJob
         expires_at: bid.expires_at,
         status: :pending
       )
+      if SagaFlags.buyer?
+        saga_name = message.fetch("idpk")
+        RabbitMQPublisher.start_saga(
+          role: :buyer,
+          name: saga_name,
+          input: {
+            cycleId: bid.cycle_id,
+            closesAt: cycle&.closes_at&.iso8601,
+            swapId: bid.swap_id,
+            expiresAt: bid.expires_at.iso8601,
+            acceptIdpk: accept_idpk,
+            bidIdpk: bid.bid_idpk,
+            bidMsgId: bid.bid_msg_id,
+            sellerCity: bid.seller_city,
+            offerId: bid.offer_id,
+            quantity: bid.quantity,
+            amount: bid.amount,
+            swapToken: message.dig("data", "swapToken")
+          }
+        )
+      end
     end
+    MarketFeed.bid_accepted(bid)
+    return if SagaFlags.buyer?
 
     result = WalletClient.new.accept_swap(swap_id: bid.swap_id, idempotency_key: accept_idpk)
     return if result.success? || result.retry_required?
 
     bid.update!(status: "rejected")
+    MarketFeed.bid_rejected(bid, reason: "WALLET_ACCEPT_FAILED")
     SwapIntention.find_by(idpk: accept_idpk)&.update!(status: :rejected)
     MarketCycleJob.perform_later(bid.cycle_id)
   end

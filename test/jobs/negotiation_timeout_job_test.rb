@@ -41,7 +41,9 @@ class NegotiationTimeoutJobTest < ActiveJob::TestCase
     assert @proposal.reload.expired?
   end
 
-  test "a retry that cannot be built marks the proposal failed instead of raising" do
+  # negotiation-proposal está retirado (49d6a78): el timeout ya no arma un reintento, así que un
+  # error al armarlo no puede ocurrir; la propuesta se cierra como failed con el motivo del retiro.
+  test "a pending proposal closes as failed without building a retry" do
     with_build_proposal_raising(NegotiationService::OverCapacityError.new("sin capacidad")) do
       assert_nothing_raised { NegotiationTimeoutJob.perform_now(@proposal.idpk) }
     end
@@ -49,7 +51,7 @@ class NegotiationTimeoutJobTest < ActiveJob::TestCase
     @proposal.reload
     assert @proposal.failed?
     assert_equal "FAILED", @proposal.status_before_type_cast
-    assert_equal "Reintento fallido (OverCapacityError): sin capacidad", @proposal.status_reason
+    assert_equal "Propuesta no retirada a tiempo; negotiation-proposal está retirado", @proposal.status_reason
     assert_no_enqueued_jobs only: NegotiationTimeoutJob
   end
 
@@ -68,43 +70,35 @@ class NegotiationTimeoutJobTest < ActiveJob::TestCase
     assert_empty pending_loop
   end
 
-  test "a pending proposal in an open window is retried with the same idpk" do
+  test "a pending proposal in an open window is not republished and the loop stops" do
     NegotiationTimeoutJob.perform_now(@proposal.idpk)
 
-    retry_message = OutboxMessage.find_by!(message_type: "negotiation-proposal")
-    assert_equal @proposal.idpk, retry_message.idpk
-    assert_not_equal @proposal.idpk, retry_message.msg_id
-    assert @proposal.reload.pending?
-    assert_enqueued_with(job: NegotiationTimeoutJob, args: [@proposal.idpk])
+    assert_equal 0, OutboxMessage.where(message_type: "negotiation-proposal").count
+    assert @proposal.reload.failed?
+    assert_no_enqueued_jobs only: NegotiationTimeoutJob
   end
 
-  test "the retry publishes the same idpk and the same energy with a new msgId" do
+  test "the original proposal is not sent again and keeps its energy" do
     first = NegotiationService.build_proposal(cycle_id: CYCLE_ID, direction: "give", energy: 100,
                                               existing_idpk: @proposal.idpk)
-    first_msg_id = RabbitMQPublisher.publish(first)
+    first_msg_id = publish_outbox(first)
 
-    assert_difference -> { OutboxMessage.where(message_type: "negotiation-proposal").count }, 1 do
+    assert_no_difference -> { OutboxMessage.where(message_type: "negotiation-proposal").count } do
       NegotiationTimeoutJob.perform_now(@proposal.idpk)
     end
 
-    original, retried = OutboxMessage.where(message_type: "negotiation-proposal").order(:id).to_a
-    assert_equal first_msg_id, original.msg_id
-    assert_equal original.idpk, retried.idpk
-    assert_equal @proposal.idpk, retried.idpk
-    assert_not_equal original.msg_id, retried.msg_id
-    assert_equal 100.0, retried.payload.dig("data", "quantity")
-    assert_equal original.payload["data"], retried.payload["data"]
+    assert_equal [first_msg_id], OutboxMessage.where(message_type: "negotiation-proposal").pluck(:msg_id)
     assert_equal 100, @proposal.reload.quantity
+    assert @proposal.failed?
   end
 
-  test "a take is retried even above own capacity" do
+  test "a take above own capacity also closes without being republished" do
     @proposal.update!(direction: "take", quantity: 5000, price_per_energy: 10)
 
-    NegotiationTimeoutJob.perform_now(@proposal.idpk)
+    assert_nothing_raised { NegotiationTimeoutJob.perform_now(@proposal.idpk) }
 
-    retried = OutboxMessage.find_by!(message_type: "negotiation-proposal")
-    assert_equal({ "direction" => "take", "quantity" => 5000.0, "pricePerEnergy" => 10.0 }, retried.payload["data"])
-    assert @proposal.reload.pending?
+    assert_equal 0, OutboxMessage.where(message_type: "negotiation-proposal").count
+    assert @proposal.reload.failed?
   end
 
   private

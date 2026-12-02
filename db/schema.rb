@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_01_200000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -20,6 +20,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.string "reason", null: false
     t.jsonb "raw_payload", default: {}, null: false
     t.datetime "created_at", null: false
+    t.index "((raw_payload ->> 'cycleId'::text)), created_at", name: "index_audit_logs_imbalance_settlement_on_cycle_id", where: "((event_type)::text = 'IMBALANCE_SETTLEMENT'::text)"
   end
 
   create_table "cycles", force: :cascade do |t|
@@ -52,17 +53,21 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.decimal "kwh_delta", precision: 20, scale: 2
     t.datetime "reconciliation_scheduled_at"
     t.datetime "reconciled_at"
+    t.jsonb "reconciliation_details", default: {}, null: false
+    t.datetime "buy_halted_at"
+    t.string "buy_halt_reason"
     t.index ["cycle_id"], name: "index_cycles_on_cycle_id", unique: true
     t.index ["market_strategy_id"], name: "index_cycles_on_market_strategy_id"
     t.index ["report_msg_id"], name: "index_cycles_on_report_msg_id"
+    t.index ["valid_until", "id"], name: "index_cycles_on_valid_until_and_id"
   end
 
   create_table "demand_events", force: :cascade do |t|
-    t.datetime "created_at", null: false
-    t.string "event_type", null: false
     t.string "idpk", null: false
+    t.string "event_type", null: false
     t.jsonb "package_body", default: {}, null: false
     t.datetime "received_at", null: false
+    t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
     t.index ["idpk"], name: "index_demand_events_on_idpk", unique: true
     t.index ["received_at"], name: "index_demand_events_on_received_at"
@@ -75,6 +80,19 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.boolean "enabled", null: false
     t.decimal "disabled_route_transport_cost", precision: 15, scale: 6
     t.index ["destination_code"], name: "index_distance_tables_on_destination_code", unique: true
+  end
+
+  create_table "feed_events", force: :cascade do |t|
+    t.string "event_type", null: false
+    t.string "cycle_id"
+    t.string "swap_id"
+    t.string "idpk"
+    t.jsonb "payload", default: {}, null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["created_at"], name: "index_feed_events_on_created_at"
+    t.index ["cycle_id"], name: "index_feed_events_on_cycle_id"
+    t.index ["swap_id"], name: "index_feed_events_on_swap_id"
   end
 
   create_table "imbalance_settlements", force: :cascade do |t|
@@ -115,6 +133,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.jsonb "raw_payload", default: {}, null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
+    t.jsonb "saga_reservation", default: {}, null: false
     t.index ["accept_idpk"], name: "index_market_bids_on_accept_idpk", unique: true
     t.index ["bid_idpk"], name: "index_market_bids_on_bid_idpk", unique: true
     t.index ["bid_msg_id"], name: "index_market_bids_on_bid_msg_id", unique: true
@@ -163,8 +182,11 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.string "exchange"
     t.string "routing_key"
     t.string "reply_to_idpk"
+    t.datetime "locked_until"
+    t.string "locked_by"
     t.index ["msg_id"], name: "index_outbox_messages_on_msg_id", unique: true
     t.index ["reply_to_idpk"], name: "index_outbox_messages_on_reply_to_idpk"
+    t.index ["status", "created_at"], name: "index_outbox_messages_on_status_and_created_at"
     t.index ["status"], name: "index_outbox_messages_on_status"
   end
 
@@ -239,6 +261,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_11_06_000004) do
     t.decimal "budget_change", null: false
     t.jsonb "raw_data", default: {}, null: false
     t.datetime "created_at", null: false
+    t.index "(((raw_data -> 'data'::text) ->> 'becauseOf'::text))", name: "index_transactions_transfer_on_because_of", where: "((operation_type)::text = 'transfer'::text)"
     t.index ["cycle_id"], name: "index_transactions_on_cycle_id"
     t.index ["idpk"], name: "index_transactions_on_idpk", unique: true
   end

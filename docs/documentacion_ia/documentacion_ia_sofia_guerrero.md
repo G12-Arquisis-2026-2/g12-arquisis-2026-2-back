@@ -41,3 +41,51 @@
 
 > - **Link de chat con Claude:**
 https://claude.ai/share/818734b3-2eaa-430b-a1af-21c0a799c1e3
+
+
+## Entrega 3
+
+> - **Modelo:** Claude (chat) y Claude Code
+
+> - **Plataforma:** Claude (web), Claude Code en Ubuntu (WSL) y la extensión de Claude en Chrome (para leer el enunciado en Notion)
+
+> - **Cómo se usó:** Usé Claude (chat) para leer el enunciado, repartir el trabajo entre los 5 integrantes y armar el plan de la entrega con la spec y los milestones. También me guió paso a paso en las tareas de infraestructura (Terraform, Prowler, nginx, API Gateway, New Relic, despliegues) y me ayudó a diagnosticar errores en producción a partir de los logs, el historial de Step Functions y las consultas que yo corría en la EC2 y en CloudShell. Usé Claude Code para revisar en modo solo lectura los PRs del grupo (sagas, Lambdas, Terraform, outbox y webhook) antes de desplegarlos, y para escribir los arreglos que salieron de esas revisiones. Cada cambio lo leí y aprobé antes del commit, los tests se corrieron en contenedores desechables y los PRs pasaron por revisión del grupo. Yo ejecuté todos los comandos, los `terraform plan/apply`, los builds y los despliegues, siempre fuera de las ventanas del reporte de negociación. Igual que en la E1 y la E2, en ningún prompt compartí claves: la API key de la wallet, la URL del broker y el secreto del webhook se cargaron con `read -s` o se generaron directamente en el servidor, y nunca quedaron en el repo, en las imágenes ni en el state de Terraform.
+
+> - **Archivos/partes afectadas:**
+- Planificación: distribución de tareas entre los 5 integrantes, plan de trabajo E3 y `docs/e3-spec-milestones.md`.
+- Incidente del connector (caída por falta de memoria): diagnóstico con Claude, cambio de la EC2 de t3.micro a t3.small, y `docker-compose.prod.yml` con `restart: unless-stopped`, healthchecks, `depends_on` y límite de logs. También `.dockerignore`, para que los `.env*` no entren a las imágenes.
+- Prowler (RNF03): reportes inicial y posterior desde CloudShell, y reparación de 3 hallazgos con evidencia antes y después (IMDSv2 obligatorio, imágenes viejas de ECR que contenían el `.env` y CloudTrail), documentados en `docs/prowler/README.md`.
+- Accesos: usuarios IAM del grupo (`proyecto-arquisis`) para no usar la cuenta root.
+- IaC (RNF02), en `infra/terraform/main.tf`:
+  - tabla DynamoDB de task tokens con TTL;
+  - secretos de la wallet y del broker en Secrets Manager;
+  - roles de las Lambdas y de Step Functions con permisos mínimos, y permisos de la EC2 para iniciar y reanudar sagas;
+  - `iam:PassRole` para el grupo;
+  - budget alert de los servicios serverless;
+  - rol de solo lectura para la integración de CloudWatch con New Relic.
+- IaC, despliegue de lo que escribió el grupo: aplicación de las Lambdas y las máquinas de estados del grupo desde CloudShell, con revisión del plan antes de cada `apply`, y corrección de sintaxis en `lambdas.tf`.
+- IaC de la infraestructura existente: `infra/terraform-recreate/` (EC2, ECR, API Gateway, S3 con CloudFront y CloudTrail), con un README para recrearla en una cuenta limpia.
+- nginx y API Gateway: bloqueo de las rutas internas (`/events`, `/events/rejected`, `/events/outbox`) y subdominio `stream.sofiaguerrero.me` con certificado de Let's Encrypt para el feed SSE, porque API Gateway HTTP no soporta streaming. También la ruta pública del webhook de New Relic, que Rails valida con un secreto en un header. Configs en `infra/nginx/`.
+- New Relic (RNF01):
+  - integración con CloudWatch (Lambda, Step Functions y DynamoDB);
+  - ajuste de las alertas "Consumidor detenido" (event timer, valor 0 en vacíos y señal perdida) y "Outbox con atraso" (señal perdida);
+  - destino webhook con el header del secreto;
+  - simulacro de incidente deteniendo el connector, para tener evidencia del aviso por correo y por el feed.
+- Back, código escrito con Claude Code y revisado por mí:
+  - `build.sh` de las Lambdas construido dentro de la imagen de Lambda (Ruby 3.3 / Amazon Linux);
+  - flags de saga por rol (`SagaFlags`), para encender solo el comprador;
+  - `token_key` como String en DynamoDB, en la Lambda y en el connector (bug de producción `Type mismatch ... expected: S actual: M`);
+  - `StuckSwapsCleanupJob`, que ya no se cae con intents del comprador;
+  - `ErrorEquals` con el formato `Function<Clase>` del runtime de Ruby en las ASL;
+  - modo local del vendedor (reservar, compensar y avisar sin la reserva remota en VPC);
+  - piso de precio de venta configurable (`SELL_PRICE_ALLOW_BELOW_BUYBACK`).
+- Revisiones con Claude Code (solo lectura): PRs de sagas, Lambdas y Terraform (Thomas), consumidor, reservas y cleanup (Max), saga final (Victor) y el controller del webhook (Cami). Con sus resultados prioricé qué desplegar y qué dejar para después de la entrega.
+- Front: el `EventSource` del feed usa `VITE_SSE_BASE_URL` (`stream.sofiaguerrero.me`), y publicación en S3 con invalidación de CloudFront.
+- Análisis en producción para G03:
+  - la saga del comprador funciona de punta a punta, pero la wallet rechaza nuestras compras (`INSUFFICIENT_ASSET`, saldo de CR negativo);
+  - por eso se activó la saga del vendedor;
+  - se diagnosticó que nuestra oferta salía vacía o cara, con diagnósticos de `MarketCycleJob` y comparación de precios entre ciudades.
+
+> - **Link de chat con Claude:**
+https://claude.ai/share/12d3f235-5cad-427e-a2e3-344cd56ca211
+

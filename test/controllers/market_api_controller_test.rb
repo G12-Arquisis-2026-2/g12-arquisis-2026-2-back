@@ -71,9 +71,12 @@ class MarketApiControllerTest < ActionDispatch::IntegrationTest
 
     assert_response :success
     experiment = response.parsed_body.find { |item| item["cycleId"] == @cycle.cycle_id }
-    assert_equal 0, experiment["deficitCovered"]
-    assert_equal 0.0, experiment["effectiveCost"]
-    assert_equal 25.0, experiment["baseline"]
+    # campos del front (5e06789): déficit 120 - 100 = 20 kWh sin cubrir, todo al precio de desbalance (2)
+    assert_equal 20.0, experiment["initialDeficitKwh"]
+    assert_equal 0.0, experiment["coveredDeficitKwh"]
+    assert_equal 40.0, experiment["effectiveCostPaid"]
+    assert_equal 40.0, experiment["baselineCost"]
+    assert_equal 0, experiment["bidsRejectedCount"]
   end
 
   private
