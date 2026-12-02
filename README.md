@@ -1,6 +1,7 @@
-# EnergyShark · Backend de Tokyo-3 (TK3) · Entrega 2
+# EnergyShark · Backend de Tokyo-3 (TK3) · Entrega 3
 
 Backend del nodo de la ciudad **Tokyo-3 (TK3)** para EnergyShark (IIC2173, 2026-2). En la E2 (protocolo v3), el nodo compra y vende energía directamente con otras ciudades. La wallet de la central actúa como escrow: custodia créditos (`CR`) y energía (`KWH`), y liquida cada swap en una sola transacción.
+En la E3, el ciclo de vida de cada swap se ejecuta como una saga en **AWS Step Functions** (una máquina para vendedor y otra para comprador, con tareas Lambda), todos los mensajes que nacen de un cambio de estado salen por un **outbox**, el panel tiene un **feed en tiempo real por SSE** y la infraestructura está descrita con **Terraform** y revisada con **Prowler**.
 
 - API en producción: https://api.sofiaguerrero.me
 - Frontend: repositorio aparte (React + Vite), publicado en S3 + CloudFront
@@ -18,8 +19,12 @@ Contexto compartido para agentes: ver [`agents.md`](https://github.com/G12-Arqui
 | `connector` (Ruby + Bunny) | Única conexión al broker. Consume `city.TK3.q` (central, otras ciudades y eventos de la wallet) y `market.TK3` (feed de ofertas), cada una en su propio canal. Valida el envelope y el `user_id`, responde ACK/NACK, reenvía a la API y publica lo que la API deja en el outbox |
 | `web` (Rails 8, modo API) | Ledger, ciclos, auditoría, cliente de la wallet y estrategia de mercado. Expone la API JSON para el frontend. Los jobs corren con Solid Queue dentro de Puma |
 | `db` (PostgreSQL 15) | Base de datos del nodo |
+| Step Functions (`energyshark-saga-vendedor`, `energyshark-saga-comprador`) | Orquestan cada swap hasta un estado terminal explícito: Liquidado, Rechazado, Cancelado (compensado) o Falla |
+| 9 Lambdas (`energyshark-*`) | Tareas de la saga: reservar, proponer, avisar, cancelar, compensar, reconciliar, verificar, revisar-plazo y aceptar. Leen la API key de la wallet desde Secrets Manager |
+| DynamoDB `energyshark-task-tokens` | Guarda los task tokens de las esperas (TTL). El connector los busca para reanudar la saga con `SendTaskSuccess` |
+| Outbox (`outbox_messages`) | Todo mensaje nace en la misma transacción que el cambio de estado; el connector lo publica al broker o inicia la saga |
 
-En producción: API Gateway (HTTP API, authorizer JWT de Auth0) → Nginx en EC2 → contenedores `web` y `connector`. Imágenes en Amazon ECR (`us-east-2`). Monitoreo con New Relic (APM en `web` y agente de infraestructura en la EC2).
+En producción: CloudFront + S3 (front) → API Gateway (HTTP API, authorizer JWT de Auth0, header `X-Origin-Verify`) → Nginx en EC2 → contenedores `web` y `connector`. El feed SSE entra por `stream.sofiaguerrero.me` directo a Nginx. Las sagas corren en Step Functions y Lambda; los task tokens, en DynamoDB, y los secretos, en Secrets Manager. Imágenes en Amazon ECR (`us-east-2`). Monitoreo con New Relic (APM, infraestructura e integración con CloudWatch para Step Functions y Lambda).
 
   El detalle está en el [diagrama UML de componentes](docs/diagrama_UML_E2.md).
 
@@ -38,12 +43,11 @@ docker compose up -d --build
 
 **No usar las credenciales reales del broker en local** mientras producción esté corriendo: los dos connectors se repartirían los mensajes de `city.TK3.q`.
 
-## Tests
+Tests de Rails y de las Lambdas de la saga:
 
 ```bash
-cd connector
-bundle install
-for f in test/*_test.rb; do ruby -Itest "$f"; done
+bin/rails test                                   # Rails (requiere PostgreSQL)
+cd infra/lambdas/saga && ruby test/handler_test.rb   # Lambdas (Ruby 3.3)
 ```
 
 Incluye los contract tests (`contract_examples_test.rb`), que validan los mensajes contra los ejemplos oficiales del curso (`test/fixtures/contracts-v3.0.2`). Corren en GitHub Actions en cada PR ([.github/workflows/ci.yml](.github/workflows/ci.yml)).
@@ -59,7 +63,13 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
 | [docs/guia-local.md](docs/guia-local.md) | Cómo correr la aplicación en local |
 | [docs/deploy-e2.md](docs/deploy-e2.md) | Pasos de deploy en EC2 y ECR, con rollback |
 | [docs/documentacion_ia/](docs/documentacion_ia/) | Logs de uso de AI por integrante |
- | [docs/monitoreo-e2.md](docs/monitoreo-e2.md) | Cómo replicar el monitoreo (New Relic APM e infraestructura, logs) |
+| [docs/monitoreo-e2.md](docs/monitoreo-e2.md) | Cómo replicar el monitoreo (New Relic APM e infraestructura, logs) |
+| [docs/e3-spec-milestones.md](docs/e3-spec-milestones.md) | Spec y milestones de la E3 |
+| [docs/ADR7.md](docs/ADR7.md) / [docs/ADR8.md](docs/ADR8.md) | Saga orquestada (AD7) y outbox (AD8) |
+| [docs/runbook.md](docs/runbook.md) | Runbook de las 5 alertas |
+| [docs/prowler/README.md](docs/prowler/README.md) | Reportes de Prowler, hallazgos reparados y evidencia |
+| [infra/terraform-recreate/README.md](infra/terraform-recreate/README.md) | Cómo recrear la infraestructura en una cuenta limpia |
+
 
 ## Alertas New Relic
 | Nombre | Query NRQL | Operador | Umbral | Ventana (for at least) | Donde mirar |
@@ -85,4 +95,26 @@ Las de la E3 son:
 - `NEW_RELIC_WEBHOOK_SECRET="secreto-falso-new-relic"`
 
 Nunca subir `.env`, `.pem` ni la API key al repositorio.
+
+
+## Infraestructura E3
+
+- **IaC (Terraform):**
+  - `infra/terraform/`: lo nuevo de la E3, aplicado en producción: tabla DynamoDB de task tokens, secretos, roles IAM, 9 Lambdas, 2 máquinas de estado (vendedor y comprador), budget alert (Step Functions y Lambda) y el rol de la integración CloudWatch → New Relic.
+  - `infra/terraform-recreate/`: la infra existente (EC2, ECR, API Gateway, S3 + CloudFront, CloudTrail), descrita para recrearla en una cuenta limpia. Ver su README.
+- **Feed SSE:** `stream.sofiaguerrero.me` va directo a nginx y expone solo `/events/stream`, porque API Gateway HTTP no soporta streaming. Se autentica con un ticket de un solo uso que se pide por la API con JWT.
+- **Seguridad:** reportes de Prowler, hallazgos reparados y evidencia en `docs/prowler/`.
+- **Decisiones:** ADR7 (saga), ADR8 (outbox), runbook de alertas en `docs/runbook.md` y diagrama UML en `docs/uml/`.
+
+### Flags de producción (`.env` de la EC2)
+| Variable | Valor en prod | Para qué |
+|---|---|---|
+| `SAGA_START_ENABLED` | `true` | Activa el inicio de sagas |
+| `SAGA_BUYER_ENABLED` / `SAGA_SELLER_ENABLED` | `true` / `true` | Saga por rol |
+| `SAGA_CALLBACKS_ENABLED` | `true` | El connector reanuda las sagas con los eventos de la wallet |
+| `SAGA_RESERVATION_ENABLED` | `false` | Reserva remota (Lambdas en VPC). Apagada: el vendedor corre en modo local |
+| `OUTBOX_CLAIM_ENABLED` | según ADR8 | Claim con `SKIP LOCKED` en el relay |
+| `SELL_PRICE_ALLOW_BELOW_BUYBACK` | `true` | Permite ofrecer bajo el buyback. Se usó para conseguir el primer swap; con `sell_price_multiplier = 1.1` no tiene efecto |
+| `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` | `3600` | Thruster no corta el stream SSE a los 30 s |
+| `RAILS_MAX_THREADS` | `10` | Hilos de Puma (el SSE ocupa un hilo por conexión) |
 
