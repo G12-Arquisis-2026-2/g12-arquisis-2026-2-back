@@ -26,7 +26,7 @@ Contexto compartido para agentes: ver [`agents.md`](https://github.com/G12-Arqui
 
 En producción: CloudFront + S3 (front) → API Gateway (HTTP API, authorizer JWT de Auth0, header `X-Origin-Verify`) → Nginx en EC2 → contenedores `web` y `connector`. El feed SSE entra por `stream.sofiaguerrero.me` directo a Nginx. Las sagas corren en Step Functions y Lambda; los task tokens, en DynamoDB, y los secretos, en Secrets Manager. Imágenes en Amazon ECR (`us-east-2`). Monitoreo con New Relic (APM, infraestructura e integración con CloudWatch para Step Functions y Lambda).
 
-  El detalle está en el [diagrama UML de componentes](docs/diagrama_UML_E2.md).
+  El detalle está en el [diagrama UML de componentes de la E3](docs/uml/diagrama_uml_e3.png) (versiones anteriores: [E2](docs/diagrama_UML_E2.md), [E1](docs/diagrama_UML_E1.md)).
 
 ## Correr en local
 
@@ -60,6 +60,7 @@ Incluye los contract tests (`contract_examples_test.rb`), que validan los mensaj
 | [docs/indices_ADRs.md](docs/indices_ADRs.md) | Índice de decisiones de arquitectura (AD1 a AD7) y su correspondencia con los archivos ADR |
 | [docs/diagrama_UML_E1.md](docs/diagrama_UML_E1.md) | Diagrama de componentes de la entrega anterior |
 | [docs/diagrama_UML_E2.md](docs/diagrama_UML_E2.md) | Diagrama de componentes actualizado para la entrega 2 |
+| [docs/uml/diagrama_uml_e3.png](docs/uml/diagrama_uml_e3.png) | Diagrama de componentes de la E3: máquinas de estados, Lambdas, outbox y feed SSE |
 | [docs/guia-local.md](docs/guia-local.md) | Cómo correr la aplicación en local |
 | [docs/deploy-e2.md](docs/deploy-e2.md) | Pasos de deploy en EC2 y ECR, con rollback |
 | [docs/documentacion_ia/](docs/documentacion_ia/) | Logs de uso de AI por integrante |
